@@ -31,3 +31,8 @@ func KillStaleCores(exe string) int { return 0 }
 // KillStalePortableCores is Windows-only; elsewhere no portable core outlives
 // its client.
 func KillStalePortableCores() int { return 0 }
+
+// StartHiddenNoFeedback is Windows-only (detached hidden subprocess).
+func StartHiddenNoFeedback(exe string, args ...string) (int, error) {
+	return 0, errors.New("core: hidden process launch is not supported on this platform")
+}
