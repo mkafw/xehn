@@ -22,8 +22,5 @@ webpki-roots = "0.26"
 xehnext-ipc = { path = "../ipc" }
 xehnext-sys = { path = "../sys" }
 
-[features]
-xcore = []
-
 [lints]
 workspace = true

@@ -54,11 +54,6 @@ fn warp_protocol_configs_pass_mihomo_validation() {
         std::fs::write(&file, &yaml).unwrap();
         let mut cmd = Command::new(&mihomo);
         cmd.args(["-t", "-d"]).arg(&work).arg("-f").arg(&file);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
         // mihomo -t may try geodata downloads if a rule references geo; WARP
         // configs use only plain rules, so a bounded wait is enough.
         let started = Instant::now();

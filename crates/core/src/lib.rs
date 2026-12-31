@@ -41,14 +41,8 @@ pub const APP_USER_MODEL_ID: &str = "XEHN.Shell";
 /// Native window title (same as the Go client's `mw.SetTitle`).
 pub const WINDOW_TITLE: &str = "XEHN VPN Client";
 
-/// Per-user data directory (`%LOCALAPPDATA%\XEHN` on Windows,
-/// `$XDG_DATA_HOME/XEHN` or `~/.local/share/XEHN` on Unix).
+/// Per-user data directory (`$XDG_DATA_HOME/XEHN` or `~/.local/share/XEHN`).
 pub fn data_dir() -> PathBuf {
-    #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    #[cfg(not(windows))]
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))

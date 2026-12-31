@@ -43,7 +43,6 @@ pub fn geo_data_ready(dir: &Path) -> bool {
     big_enough(dir, "geosite.dat") && big_enough(dir, "geoip.dat")
 }
 
-#[cfg(not(feature = "xcore"))]
 fn validate_protobuf_dat(bytes: &[u8]) -> Result<(), String> {
     let mut pos = 0usize;
     let mut entries = 0usize;
@@ -100,10 +99,6 @@ pub fn geo_data_valid(dir: &Path, mihomo_bin: &Path) -> Result<(), String> {
     let geosite_path = dir.join("geosite.dat");
     let geosite_bytes = std::fs::read(&geosite_path)
         .map_err(|e| format!("读取 geosite.dat 失败: {e}"))?;
-    #[cfg(feature = "xcore")]
-    xcore::xcore::geo::validate_geosite_dat(&geosite_bytes)
-        .map_err(|e| format!("geosite.dat 校验失败: {e}"))?;
-    #[cfg(not(feature = "xcore"))]
     validate_protobuf_dat(&geosite_bytes)
         .map_err(|e| format!("geosite.dat 校验失败: {e}"))?;
 
@@ -111,10 +106,6 @@ pub fn geo_data_valid(dir: &Path, mihomo_bin: &Path) -> Result<(), String> {
     if geoip_dat.is_file() {
         let geoip_bytes = std::fs::read(&geoip_dat)
             .map_err(|e| format!("读取 geoip.dat 失败: {e}"))?;
-        #[cfg(feature = "xcore")]
-        xcore::xcore::geo::validate_geoip_dat(&geoip_bytes)
-            .map_err(|e| format!("geoip.dat 校验失败: {e}"))?;
-        #[cfg(not(feature = "xcore"))]
         validate_protobuf_dat(&geoip_bytes)
             .map_err(|e| format!("geoip.dat 校验失败: {e}"))?;
         return Ok(());

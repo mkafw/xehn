@@ -18,8 +18,5 @@ xehnext-ipc = { path = "../ipc" }
 xehnext-sys = { path = "../sys" }
 xehnext-ui = { path = "../ui" }
 
-[features]
-xcore = ["xehnext-core/xcore"]
-
 [lints]
 workspace = true

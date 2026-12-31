@@ -3,8 +3,6 @@
 //! The test briefly edits the developer's HKCU WinINET proxy settings and
 //! always restores the snapshot read at entry, before any assertion runs.
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -15,11 +13,6 @@ use xehnext_sys::proxy::{
     ProxySnapshot, read_proxy_snapshot, set_system_proxy, system_proxy_enabled_at,
     unset_system_proxy,
 };
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-#[cfg(windows)]
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 fn xehn_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_xehn"))
@@ -52,20 +45,8 @@ fn watchdog_restores_proxy_after_client_is_killed() {
     let applied_snapshot = read_proxy_snapshot();
 
     // 3. Dummy "client" process the watchdog waits on.
-    #[cfg(windows)]
-    let mut dummy_cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/c", "ping -n 60 127.0.0.1 >nul"]);
-        c.creation_flags(CREATE_NO_WINDOW);
-        c
-    };
-    #[cfg(not(windows))]
-    let mut dummy_cmd = {
-        let mut c = Command::new("sleep");
-        c.arg("60");
-        c
-    };
-    let mut dummy = dummy_cmd
+    let mut dummy = Command::new("sleep")
+        .arg("60")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -73,15 +54,13 @@ fn watchdog_restores_proxy_after_client_is_killed() {
     let dummy_pid = dummy.id();
 
     // 4. Detached watchdog guarding the dummy pid.
-    let mut wd_cmd = Command::new(xehn_exe());
-    wd_cmd
+    let mut watchdog = Command::new(xehn_exe())
         .args(["watchdog", "--client-pid", &dummy_pid.to_string()])
         .env("XEHN_PROXY_SNAPSHOT", &snap_file)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    wd_cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-    let mut watchdog = wd_cmd.spawn().expect("spawn watchdog");
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn watchdog");
     std::thread::sleep(Duration::from_millis(900));
     let still_enabled_while_client_alive = system_proxy_enabled_at(port);
 

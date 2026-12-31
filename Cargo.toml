@@ -32,28 +32,6 @@ slint = { version = "1.19.1", default-features = false, features = [
 ] }
 slint-build = "1.19.1"
 libc = "0.2"
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_System_DataExchange",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_IO",
-    "Win32_System_Memory",
-    "Win32_System_Ole",
-    "Win32_System_JobObjects",
-    "Win32_System_Pipes",
-    "Win32_System_ProcessStatus",
-    "Win32_System_Registry",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_NetworkManagement",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_NetworkManagement_Ndis",
-    "Win32_Networking_WinSock",
-] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

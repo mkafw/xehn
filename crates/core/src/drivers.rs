@@ -270,387 +270,6 @@ impl ExitDriver for MihomoExit {
     }
 }
 
-/// In-process X-Core engine (Windows host): binds the same mixed port and
-/// consumes the same Clash YAML as the mihomo exit, so the control plane and
-/// system-proxy wiring stay unchanged. Selected with `XEHN_CORE=xcore`.
-/// Endpoint rotation for the native X-Core WARP path: re-renders the config
-/// with the next ranked endpoint when a start attempt fails (same behaviour
-/// as the mihomo WarpExit rotation).
-struct XCoreRotation {
-    acct: WarpAccount,
-    proto: WarpProto,
-    family: String,
-    mtu: i32,
-    mixed_port: u16,
-    api_port: u16,
-    opts: crate::config::RenderOptions,
-    candidates: Vec<String>,
-    next: usize,
-    current: String,
-    started_once: bool,
-}
-
-pub struct XCoreExit {
-    spec: MihomoSpec,
-    target: ProbeTarget,
-    #[cfg(feature = "xcore")]
-    service: Option<xcore::xcore::service::XcoreService>,
-    tun: Option<(String, u16)>,
-    #[cfg(feature = "xcore")]
-    tun_runtime: Option<xcore::win_tun::TunRuntime>,
-    fallback: Option<Box<dyn ExitDriver>>,
-    node: Option<String>,
-    rotation: Option<XCoreRotation>,
-    health_via_api: Option<String>,
-}
-
-impl XCoreExit {
-    pub fn new(spec: MihomoSpec, target: ProbeTarget) -> Self {
-        Self {
-            spec,
-            target,
-            #[cfg(feature = "xcore")]
-            service: None,
-            tun: None,
-            #[cfg(feature = "xcore")]
-            tun_runtime: None,
-            fallback: None,
-            node: None,
-            rotation: None,
-            health_via_api: None,
-        }
-    }
-
-    pub fn set_config_yaml(&mut self, yaml: String) {
-        self.spec.config_yaml = yaml;
-    }
-
-    pub fn prefer_delay_api(&mut self, group: &str) {
-        self.health_via_api = Some(group.to_string());
-    }
-
-    pub fn set_health_url(&mut self, url: &str) {
-        self.target.url = url.to_string();
-    }
-
-    pub fn api_port(&self) -> u16 {
-        #[cfg(feature = "xcore")]
-        if let Some(port) = self.service.as_ref().and_then(|s| s.api_addr.map(|a| a.port())) {
-            return port;
-        }
-        self.spec.api_port
-    }
-
-    /// Rotate the WARP endpoint across ranked candidates on retry/reconnect.
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_rotation(
-        mut self,
-        acct: WarpAccount,
-        proto: WarpProto,
-        family: String,
-        mtu: i32,
-        mixed_port: u16,
-        api_port: u16,
-        candidates: Vec<String>,
-        opts: crate::config::RenderOptions,
-    ) -> Self {
-        if candidates.len() > 1 {
-            let current = candidates[0].clone();
-            self.rotation = Some(XCoreRotation {
-                acct,
-                proto,
-                family,
-                mtu,
-                mixed_port,
-                api_port,
-                opts,
-                candidates,
-                next: 1,
-                current,
-                started_once: false,
-            });
-        }
-        self
-    }
-
-    fn rotate_if_needed(&mut self, log: &mut dyn FnMut(&str)) {
-        let mut update: Option<(String, String)> = None;
-        if let Some(rot) = self.rotation.as_mut() {
-            let mut chosen: Option<String> = None;
-            if !rot.started_once {
-                let fresh = crate::warpreg::ranked_candidates(rot.proto, &rot.family, "");
-                if !fresh.is_empty() {
-                    rot.candidates = fresh;
-                    rot.next = 1;
-                    let first = rot.candidates[0].clone();
-                    if first != rot.current {
-                        chosen = Some(first);
-                    }
-                }
-                rot.started_once = true;
-            } else if rot.next < rot.candidates.len() {
-                let ep = rot.candidates[rot.next].clone();
-                rot.next += 1;
-                chosen = Some(ep);
-            }
-            if let Some(ep) = chosen {
-                match warpconf::render_warp_config(
-                    &rot.acct,
-                    rot.proto,
-                    &ep,
-                    &rot.family,
-                    rot.mtu,
-                    rot.mixed_port,
-                    rot.api_port,
-                ) {
-                    Ok(y) => {
-                        let y = warpconf::apply_routing_rules(&y, &rot.opts, "WARP", &[]);
-                        update = Some((ep, y));
-                    }
-                    Err(e) => log(&format!("xcore: re-render endpoint {ep} failed: {e}")),
-                }
-            }
-        }
-        if let Some((ep, y)) = update {
-            log(&format!("xcore: rotating WARP endpoint -> {ep}"));
-            if let Some(rot) = self.rotation.as_mut() {
-                rot.current = ep;
-            }
-            self.spec.config_yaml = y;
-        }
-    }
-
-    /// Enable the wintun TUN data plane (Windows): the adapter captures the
-    /// default routes, packets go through the selfstack and the local mixed
-    /// inbound, and the host DNS guard points resolvers at the TUN peers.
-    pub fn with_tun(mut self, enabled: bool, device: &str, mtu: i32) -> Self {
-        if enabled {
-            let mtu = if mtu <= 0 { 1280 } else { mtu.min(u16::MAX as i32) as u16 };
-            let device = if device.trim().is_empty() {
-                "XEHN".to_string()
-            } else {
-                device.trim().to_string()
-            };
-            self.tun = Some((device, mtu));
-        }
-        self
-    }
-
-    /// Optional mihomo exit used when X-Core fails to start (`XEHN_CORE_FALLBACK=1`).
-    pub fn with_fallback(mut self, fallback: Box<dyn ExitDriver>) -> Self {
-        self.fallback = Some(fallback);
-        self
-    }
-
-    /// Select a proxy by name inside the runtime (empty = config default).
-    pub fn with_node(mut self, node: &str) -> Self {
-        let n = node.trim();
-        if !n.is_empty() {
-            self.node = Some(n.to_string());
-        }
-        self
-    }
-
-    /// Prefer the engine work dir (Engine::new syncs geosite/geoip there);
-    /// fall back to the directory next to mihomo.exe (core dir).
-    fn geo_dir(&self) -> PathBuf {
-        let core_dir = self
-            .spec
-            .binary
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_default();
-        for dir in [self.spec.work_dir.clone(), core_dir] {
-            if dir.join("geoip.dat").is_file() || dir.join("geosite.dat").is_file() {
-                return dir;
-            }
-        }
-        self.spec.work_dir.clone()
-    }
-
-    #[cfg(feature = "xcore")]
-    fn start_xcore(&mut self, log: &mut dyn FnMut(&str)) -> Result<(), String> {
-        self.rotate_if_needed(log);
-        let geo = self.geo_dir();
-        // SAFETY: the engine runs in a single thread and xcore reads this
-        // variable synchronously inside start_with_node; no other thread
-        // mutates the process environment concurrently.
-        unsafe { std::env::set_var("XEHN_XCORE_GEO_DIR", &geo) };
-        let mut started = None;
-        let mut last_err = String::new();
-        for attempt in 0..6 {
-            match xcore::xcore::service::XcoreService::start_with_options(
-                &self.spec.config_yaml,
-                self.spec.mixed_port,
-                self.node.as_deref(),
-                self.tun.is_some(),
-            ) {
-                Ok(svc) => {
-                    started = Some(svc);
-                    break;
-                }
-                Err(e) => {
-                    let retryable = e.contains("bind") || e.contains("10048");
-                    last_err = e;
-                    if !retryable || attempt == 5 {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            }
-        }
-        let svc = match started {
-            Some(svc) => {
-                log(&format!(
-                    "xcore: listening socks/mixed {} (dns {}, geo {})",
-                    svc.socks_addr,
-                    svc.dns_addr,
-                    geo.display()
-                ));
-                svc
-            }
-            None => return Err(format!("xcore: {last_err}")),
-        };
-        if let Some((device, mtu)) = self.tun.clone() {
-            let core_dir = self
-                .spec
-                .binary
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_default();
-            let dll = core_dir.join("wintun.dll");
-            if dll.is_file() {
-                // SAFETY: the engine is single-threaded and this only selects
-                // which wintun.dll xcore loads synchronously in TunRuntime::start.
-                unsafe { std::env::set_var("XEHN_WINTUN_DLL", &dll) };
-            }
-            let bypass = xcore::win_tun::collect_bypass_ips(&self.spec.config_yaml);
-            if !bypass.is_empty() {
-                log(&format!(
-                    "xcore: TUN bypass candidates: {} IP(s)",
-                    bypass.len()
-                ));
-            }
-            match xcore::win_tun::TunRuntime::start_with_bypass(
-                &device,
-                mtu,
-                svc.socks_addr,
-                Some(svc.dns_addr),
-                &bypass,
-            ) {
-                Ok(tun) => {
-                    log(&format!("xcore: TUN adapter {device} up (mtu {mtu})"));
-                    self.tun_runtime = Some(tun);
-                }
-                Err(e) => {
-                    drop(svc);
-                    return Err(format!("xcore: {e}"));
-                }
-            }
-        }
-        self.service = Some(svc);
-        Ok(())
-    }
-
-    #[cfg(not(feature = "xcore"))]
-    fn start_xcore(&mut self, log: &mut dyn FnMut(&str)) -> Result<(), String> {
-        let _ = (
-            self.geo_dir(),
-            &self.node,
-            &self.tun,
-            &self.target,
-        );
-        self.rotate_if_needed(log);
-        Err("xcore feature is not enabled in this build".into())
-    }
-}
-
-impl ExitDriver for XCoreExit {
-    fn kind(&self) -> ExitKind {
-        ExitKind::Mihomo
-    }
-    fn available(&mut self) -> Result<(), String> {
-        if self.spec.config_yaml.trim().is_empty() {
-            return Err("xcore: empty config".into());
-        }
-        Ok(())
-    }
-    fn start(&mut self, deadline: Instant, log: &mut dyn FnMut(&str)) -> Result<(), String> {
-        if let Err(e) = self.start_xcore(log) {
-            log(&e);
-            if let Some(fb) = self.fallback.as_mut() {
-                log("xcore: start failed, falling back to mihomo");
-                return fb.start(deadline, log);
-            }
-            return Err(e);
-        }
-        Ok(())
-    }
-    fn stop(&mut self, log: &mut dyn FnMut(&str)) {
-        #[cfg(feature = "xcore")]
-        {
-            if let Some(tun) = self.tun_runtime.take() {
-                tun.stop();
-                log("xcore: TUN adapter removed");
-            }
-            if let Some(svc) = self.service.take() {
-                drop(svc);
-                log("xcore: stopped");
-            }
-        }
-        if let Some(fb) = self.fallback.as_mut() {
-            fb.stop(log);
-        }
-    }
-    fn health(&mut self, deadline: Instant) -> Result<u64, String> {
-        #[cfg(feature = "xcore")]
-        if self.service.is_some() {
-            let res = if let Some(group) = &self.health_via_api {
-                let remain_ms = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .clamp(500, 60_000) as u32;
-                crate::delay::measure_delay(self.api_port(), group, &self.target.url, remain_ms)
-            } else {
-                self.target.probe_via_proxy(self.spec.mixed_port, deadline)
-            };
-            if let Ok(ms) = res
-                && let Some(rot) = self.rotation.as_ref()
-                && !rot.current.is_empty()
-            {
-                crate::warpreg::record_endpoint(rot.proto, &rot.family, &rot.current, ms);
-            }
-            return res;
-        }
-        if let Some(fb) = self.fallback.as_mut() {
-            return fb.health(deadline);
-        }
-        Err("xcore is not running".into())
-    }
-    fn is_running(&self) -> bool {
-        #[cfg(feature = "xcore")]
-        if self.service.is_some() {
-            return true;
-        }
-        self.fallback.as_ref().is_some_and(|f| f.is_running())
-    }
-    fn tick(&mut self, log: &mut dyn FnMut(&str)) {
-        if let Some(fb) = self.fallback.as_mut() {
-            fb.tick(log);
-        }
-    }
-    fn tun_self_dns(&self) -> bool {
-        #[cfg(feature = "xcore")]
-        {
-            self.tun_runtime.is_some()
-        }
-        #[cfg(not(feature = "xcore"))]
-        {
-            false
-        }
-    }
-}
-
 /// Static configuration for the OpenVPN exit (single or chained mihomo core).
 pub struct OpenVpnExitConfig {
     pub spec: MihomoSpec,
@@ -828,39 +447,20 @@ fn probe_openvpn_http_ok(mixed_port: u16) -> bool {
 /// the tunnel, remembers throughput and skips slow relays.
 pub struct OpenVpnExit {
     inner: MihomoExit,
-    xcore: XCoreExit,
-    use_xcore: bool,
-    using_xcore: bool,
     rotation: Option<OpenVpnRotation>,
     routing: Option<WarpRouting>,
 }
 
 impl OpenVpnExit {
     pub fn new(cfg: OpenVpnExitConfig) -> Self {
-        let mut inner = MihomoExit::new(cfg.spec.clone(), cfg.target.clone());
+        let mut inner = MihomoExit::new(cfg.spec, cfg.target);
         inner.prefer_delay_api("OPENVPN");
         inner.set_health_url(OVPN_HEALTH_URL);
-        let mut xcore = XCoreExit::new(cfg.spec, cfg.target);
-        xcore.prefer_delay_api("OPENVPN");
-        xcore.set_health_url(OVPN_HEALTH_URL);
         Self {
             inner,
-            xcore,
-            use_xcore: false,
-            using_xcore: false,
             rotation: None,
             routing: None,
         }
-    }
-
-    pub fn with_xcore(mut self, enabled: bool) -> Self {
-        self.use_xcore = enabled;
-        self
-    }
-
-    pub fn with_tun(mut self, enabled: bool, device: &str, mtu: i32) -> Self {
-        self.xcore = self.xcore.with_tun(enabled, device, mtu);
-        self
     }
 
     pub fn with_routing(
@@ -929,7 +529,6 @@ impl OpenVpnExit {
 
     pub fn set_health_group(&mut self, group: &str) {
         self.inner.prefer_delay_api(group);
-        self.xcore.prefer_delay_api(group);
     }
 
     fn advance(rot: &mut OpenVpnRotation) {
@@ -1016,21 +615,11 @@ impl ExitDriver for OpenVpnExit {
         ExitKind::OpenVpn
     }
     fn available(&mut self) -> Result<(), String> {
-        if self.use_xcore && !self.xcore.spec.config_yaml.contains("tls-crypt-v2") {
-            self.xcore.available()
-        } else {
-            self.inner.available()
-        }
+        self.inner.available()
     }
     fn start(&mut self, deadline: Instant, log: &mut dyn FnMut(&str)) -> Result<(), String> {
         let Some(rot) = self.rotation.as_mut() else {
-            let use_xc = self.use_xcore && !self.xcore.spec.config_yaml.contains("tls-crypt-v2");
-            self.using_xcore = use_xc;
-            return if use_xc {
-                self.xcore.start(deadline, log)
-            } else {
-                self.inner.start(deadline, log)
-            };
+            return self.inner.start(deadline, log);
         };
         let first_call = !rot.started;
         rot.started = true;
@@ -1068,34 +657,19 @@ impl ExitDriver for OpenVpnExit {
                 rot.relays.len()
             ));
             let is_udp_relay = yaml.contains("proto: \"udp\"");
-            let use_xc = self.use_xcore && !yaml.contains("tls-crypt-v2");
-            self.using_xcore = use_xc;
-            let start_res = if use_xc {
-                self.xcore.set_config_yaml(yaml);
-                self.xcore.start(deadline, log)
-            } else {
-                self.inner.set_config_yaml(yaml);
-                self.inner.start(deadline, log)
-            };
+            self.inner.set_config_yaml(yaml);
+            let start_res = self.inner.start(deadline, log);
             if let Err(e) = start_res {
                 log(&format!("openvpn: relay {id} start failed: {e}"));
                 crate::vpngate::mark_relay_failed(&id);
-                if use_xc {
-                    self.xcore.stop(log);
-                } else {
-                    self.inner.stop(log);
-                }
+                self.inner.stop(log);
                 last_err = e;
                 continue;
             }
             // First prove the UNDERLAY (selected WARP protocol / subscription
             // node) itself works. If the base is down, do not blame or mark
             // the relay: rotate the base endpoint on the next attempt.
-            let api = if use_xc {
-                self.xcore.api_port()
-            } else {
-                Self::api_port(rot)
-            };
+            let api = Self::api_port(rot);
             let group = Self::base_group(rot);
             if let Err(e) = crate::delay::measure_delay(
                 api,
@@ -1106,11 +680,7 @@ impl ExitDriver for OpenVpnExit {
                 log(&format!(
                     "openvpn: 前置 {group} 不可用（{e}），不使用该底座，稍后换端点重试"
                 ));
-                if use_xc {
-                    self.xcore.stop(log);
-                } else {
-                    self.inner.stop(log);
-                }
+                self.inner.stop(log);
                 return Err(format!("前置 {group} 不可用: {e}"));
             }
             // Wait for the OpenVPN handshake through the REST delay API: the
@@ -1124,27 +694,15 @@ impl ExitDriver for OpenVpnExit {
             } else {
                 Duration::from_secs(32)
             };
-            let health_res = if use_xc {
-                self.xcore.health(Instant::now() + handshake_wait)
-            } else {
-                self.inner.health(Instant::now() + handshake_wait)
-            };
+            let health_res = self.inner.health(Instant::now() + handshake_wait);
             if let Err(e) = health_res {
                 log(&format!("openvpn: relay {id} handshake not ready: {e}"));
                 crate::vpngate::mark_relay_failed(&id);
-                if use_xc {
-                    self.xcore.stop(log);
-                } else {
-                    self.inner.stop(log);
-                }
+                self.inner.stop(log);
                 last_err = format!("relay {id} handshake failed: {e}");
                 continue;
             }
-            let mixed_port = if use_xc {
-                self.xcore.spec.mixed_port
-            } else {
-                self.inner.spec.mixed_port
-            };
+            let mixed_port = self.inner.spec.mixed_port;
             match probe_openvpn_burst_bps(mixed_port) {
                 Some(burst) => {
                     // Stage 2 only runs when the burst passes the floor (or the
@@ -1172,11 +730,7 @@ impl ExitDriver for OpenVpnExit {
                             jitter,
                             crate::vpngate::OPENVPN_STEADY_MIN_BPS * 8.0 / 1e6
                         ));
-                        if use_xc {
-                            self.xcore.stop(log);
-                        } else {
-                            self.inner.stop(log);
-                        }
+                        self.inner.stop(log);
                         last_err = format!("relay {id} slow/unstable");
                         continue;
                     }
@@ -1200,11 +754,7 @@ impl ExitDriver for OpenVpnExit {
                         "openvpn: relay {id} carried no data in 5 s, trying next"
                     ));
                     crate::vpngate::mark_relay_failed(&id);
-                    if use_xc {
-                        self.xcore.stop(log);
-                    } else {
-                        self.inner.stop(log);
-                    }
+                    self.inner.stop(log);
                     last_err = format!("relay {id} download probe failed");
                     continue;
                 }
@@ -1213,35 +763,19 @@ impl ExitDriver for OpenVpnExit {
         Err(last_err)
     }
     fn stop(&mut self, log: &mut dyn FnMut(&str)) {
-        if self.using_xcore {
-            self.xcore.stop(log);
-        } else {
-            self.inner.stop(log);
-        }
+        self.inner.stop(log);
     }
     fn health(&mut self, deadline: Instant) -> Result<u64, String> {
-        if self.using_xcore {
-            self.xcore.health(deadline)
-        } else {
-            self.inner.health(deadline)
-        }
+        self.inner.health(deadline)
     }
     fn is_running(&self) -> bool {
-        if self.using_xcore {
-            self.xcore.is_running()
-        } else {
-            self.inner.is_running()
-        }
+        self.inner.is_running()
     }
     fn tick(&mut self, log: &mut dyn FnMut(&str)) {
-        if self.using_xcore {
-            self.xcore.tick(log);
-        } else {
-            self.inner.tick(log);
-        }
+        self.inner.tick(log);
     }
     fn tun_self_dns(&self) -> bool {
-        self.using_xcore && self.xcore.tun_self_dns()
+        false
     }
     fn current_relay(&self) -> Option<String> {
         self.rotation.as_ref().and_then(|r| {
@@ -1251,12 +785,7 @@ impl ExitDriver for OpenVpnExit {
         })
     }
     fn bandwidth(&mut self) -> Option<f64> {
-        let port = if self.using_xcore {
-            self.xcore.spec.mixed_port
-        } else {
-            self.inner.spec.mixed_port
-        };
-        probe_openvpn_session_bps(port)
+        probe_openvpn_session_bps(self.inner.spec.mixed_port)
     }
 }
 
@@ -1289,9 +818,6 @@ struct PsiphonRotation {
 /// riding the WARP base rendered in the same mihomo core.
 pub struct PsiphonExit {
     inner: MihomoExit,
-    xcore: XCoreExit,
-    use_xcore: bool,
-    using_xcore: bool,
     proc: Option<crate::psiphon::PsiphonProcess>,
     routing: Option<WarpRouting>,
     exe_path: PathBuf,
@@ -1305,15 +831,10 @@ pub struct PsiphonExit {
 
 impl PsiphonExit {
     pub fn new(cfg: PsiphonExitConfig) -> Self {
-        let mut inner = MihomoExit::new(cfg.spec.clone(), cfg.target.clone());
+        let mut inner = MihomoExit::new(cfg.spec, cfg.target);
         inner.prefer_delay_api("PSIPHON");
-        let mut xcore = XCoreExit::new(cfg.spec, cfg.target);
-        xcore.prefer_delay_api("PSIPHON");
         Self {
             inner,
-            xcore,
-            use_xcore: false,
-            using_xcore: false,
             proc: None,
             routing: None,
             exe_path: cfg.exe_path,
@@ -1324,16 +845,6 @@ impl PsiphonExit {
             underlay_port: cfg.underlay_port,
             rotation: None,
         }
-    }
-
-    pub fn with_xcore(mut self, enabled: bool) -> Self {
-        self.use_xcore = enabled;
-        self
-    }
-
-    pub fn with_tun(mut self, enabled: bool, device: &str, mtu: i32) -> Self {
-        self.xcore = self.xcore.with_tun(enabled, device, mtu);
-        self
     }
 
     pub fn with_routing(
@@ -1404,24 +915,18 @@ impl PsiphonExit {
             Some(rt) => rt.apply(yaml),
             None => yaml,
         };
-        self.inner.set_config_yaml(yaml.clone());
-        self.xcore.set_config_yaml(yaml);
+        self.inner.set_config_yaml(yaml);
         Ok(())
     }
 
     pub fn pid(&self) -> Option<u32> {
-        if self.using_xcore {
-            None
-        } else {
-            self.inner.pid()
-        }
+        self.inner.pid()
     }
 
     /// Override the proxy-group used for the REST delay health probe
     /// (subscription mode names its exit group `SUB-EXIT`).
     pub fn set_health_group(&mut self, group: &str) {
         self.inner.prefer_delay_api(group);
-        self.xcore.prefer_delay_api(group);
     }
 }
 
@@ -1439,11 +944,7 @@ impl ExitDriver for PsiphonExit {
                 self.base_config.display()
             ));
         }
-        if self.use_xcore {
-            self.xcore.available()
-        } else {
-            self.inner.available()
-        }
+        self.inner.available()
     }
     fn start(&mut self, deadline: Instant, log: &mut dyn FnMut(&str)) -> Result<(), String> {
         let mut ep_to_render: Option<String> = None;
@@ -1475,12 +976,7 @@ impl ExitDriver for PsiphonExit {
         // Start the WARP/subscription underlay core BEFORE psiphon.exe: psiphon's
         // very first server-list fetch dials its upstream SOCKS immediately, and
         // a refused connection there makes it back off for tens of seconds.
-        self.using_xcore = self.use_xcore;
-        let base_res = if self.using_xcore {
-            self.xcore.start(deadline, log)
-        } else {
-            self.inner.start(deadline, log)
-        };
+        let base_res = self.inner.start(deadline, log);
         if let Err(e) = base_res {
             log(&format!("psiphon: base core start failed: {e}"));
             return Err(e);
@@ -1497,11 +993,7 @@ impl ExitDriver for PsiphonExit {
             Ok(p) => p,
             Err(e) => {
                 log(&format!("psiphon: {e}"));
-                if self.using_xcore {
-                    self.xcore.stop(log);
-                } else {
-                    self.inner.stop(log);
-                }
+                self.inner.stop(log);
                 return Err(e);
             }
         };
@@ -1516,22 +1008,14 @@ impl ExitDriver for PsiphonExit {
         if let Err(e) = proc.wait_ready(self.socks_port, wait, log) {
             log(&format!("psiphon: {e}"));
             proc.stop();
-            if self.using_xcore {
-                self.xcore.stop(log);
-            } else {
-                self.inner.stop(log);
-            }
+            self.inner.stop(log);
             return Err(e);
         }
         self.proc = Some(proc);
         Ok(())
     }
     fn stop(&mut self, log: &mut dyn FnMut(&str)) {
-        if self.using_xcore {
-            self.xcore.stop(log);
-        } else {
-            self.inner.stop(log);
-        }
+        self.inner.stop(log);
         if let Some(mut p) = self.proc.take() {
             p.stop();
         }
@@ -1544,11 +1028,7 @@ impl ExitDriver for PsiphonExit {
         if !alive {
             return Err("psiphon.exe 未运行或已退出".into());
         }
-        if self.using_xcore {
-            self.xcore.health(deadline)
-        } else {
-            self.inner.health(deadline)
-        }
+        self.inner.health(deadline)
     }
     fn is_running(&self) -> bool {
         let p_ok = self
@@ -1556,22 +1036,13 @@ impl ExitDriver for PsiphonExit {
             .as_ref()
             .map(|p| xehnext_sys::proc::pid_alive(p.pid()))
             .unwrap_or(false);
-        let core_ok = if self.using_xcore {
-            self.xcore.is_running()
-        } else {
-            self.inner.is_running()
-        };
-        core_ok && p_ok
+        self.inner.is_running() && p_ok
     }
     fn tick(&mut self, log: &mut dyn FnMut(&str)) {
-        if self.using_xcore {
-            self.xcore.tick(log);
-        } else {
-            self.inner.tick(log);
-        }
+        self.inner.tick(log);
     }
     fn tun_self_dns(&self) -> bool {
-        self.using_xcore && self.xcore.tun_self_dns()
+        false
     }
 }
 

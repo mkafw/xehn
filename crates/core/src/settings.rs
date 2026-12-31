@@ -85,11 +85,7 @@ fn default_warp_proto() -> String {
     "wg".into()
 }
 fn default_core_engine() -> String {
-    if cfg!(feature = "xcore") {
-        "xcore".into()
-    } else {
-        "mihomo".into()
-    }
+    "mihomo".into()
 }
 
 impl Default for Settings {
@@ -164,11 +160,7 @@ impl Settings {
             }
             Err(_) => Settings::default(),
         };
-        if cfg!(feature = "xcore") {
-            if s.core_engine.is_empty() || s.core_engine.eq_ignore_ascii_case("mihomo") {
-                s.core_engine = "xcore".into();
-            }
-        } else if s.core_engine.is_empty() || s.core_engine.eq_ignore_ascii_case("xcore") {
+        if s.core_engine.is_empty() || s.core_engine.eq_ignore_ascii_case("xcore") {
             s.core_engine = "mihomo".into();
         }
         s

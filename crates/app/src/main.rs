@@ -1760,8 +1760,7 @@ fn spawn_engine(settings: Arc<Mutex<Settings>>) -> (EngineHandle, std::thread::J
                         // and anything the render reads changed.
                         let any_running = engine.manager.enumerate().iter().any(|e| e.running);
                         let warp_needs_rebuild = cur.conn_mode != "subscription"
-                            && !engine.warp_active
-                            && !engine.xcore_native_warp;
+                            && !engine.warp_active;
                         if !any_running
                             && (engine_settings_changed(&applied, &cur) || warp_needs_rebuild)
                         {
@@ -1769,21 +1768,14 @@ fn spawn_engine(settings: Arc<Mutex<Settings>>) -> (EngineHandle, std::thread::J
                             applied = cur.clone();
                         }
                         if cur.tun_mode && !any_running {
-                            let dll = xehnext_core::paths::core_dir()
-                                .map(|d| d.join("wintun.dll"))
-                                .filter(|p| p.is_file());
                             xehnext_sys::tun::reap_own_tun_adapters(
-                                dll.as_deref(),
+                                None,
                                 xehnext_sys::tun::OWN_TUN_PREFIXES,
                                 &mut |m| log::info!("{m}"),
                             );
                         }
-                        let target_name = if engine.xcore_native_warp {
-                            "xcore"
-                        } else if engine.warp_active {
+                        let target_name = if engine.warp_active {
                             "warp"
-                        } else if cur.core_engine == "xcore" {
-                            "xcore"
                         } else {
                             "mihomo"
                         };

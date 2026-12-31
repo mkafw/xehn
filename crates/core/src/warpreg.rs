@@ -645,11 +645,6 @@ fn curl_speed(port: u16) -> f64 {
     }
 }
 
-fn prefer_xcore_for_warp(_proto: WarpProto) -> bool {
-    cfg!(feature = "xcore")
-        && !std::env::var("XEHN_CORE").is_ok_and(|v| v.eq_ignore_ascii_case("mihomo"))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn measure_endpoint_speed(
     acct: &WarpAccount,
@@ -660,37 +655,6 @@ fn measure_endpoint_speed(
     mihomo_bin: &Path,
     dir: &Path,
 ) -> f64 {
-    #[cfg(feature = "xcore")]
-    if prefer_xcore_for_warp(proto) {
-        let yaml = match warpconf::render_warp_config(acct, proto, ep, family, mtu, 0, 0) {
-            Ok(y) => y,
-            Err(_) => return 0.0,
-        };
-        let mut svc = match xcore::xcore::service::XcoreService::start_isolated(&yaml, 0) {
-            Ok(s) => s,
-            Err(_) => return 0.0,
-        };
-        let mixed = svc.socks_addr.port();
-        let api = svc.api_addr.map(|a| a.port()).unwrap_or(0);
-        let mut mbps = 0.0;
-        if api != 0
-            && crate::delay::measure_delay(api, "WARP", "http://www.gstatic.com/generate_204", 4000)
-                .is_ok()
-        {
-            let total: f64 = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..SPEED_STREAMS)
-                    .map(|_| {
-                        let port = mixed;
-                        scope.spawn(move || curl_speed(port))
-                    })
-                    .collect();
-                handles.into_iter().filter_map(|h| h.join().ok()).sum()
-            });
-            mbps = total * 8.0 / 1e6;
-        }
-        svc.stop();
-        return mbps;
-    }
     let mixed = free_port();
     let api = free_port();
     if mixed == 0 || api == 0 || mixed == api {
@@ -775,46 +739,12 @@ pub fn scan_endpoints(
                 .cloned()
                 .collect();
             scope.spawn(move || {
-                let scan_xcore = prefer_xcore_for_warp(proto);
                 let scan_dir = wd.join(format!("warp-scan-{wi}"));
-                if !scan_xcore && std::fs::create_dir_all(&scan_dir).is_err() {
+                if std::fs::create_dir_all(&scan_dir).is_err() {
                     return;
                 }
                 for ep in chunk {
                     let started = Instant::now();
-                    #[cfg(feature = "xcore")]
-                    let res = if scan_xcore {
-                        let yaml = match warpconf::render_warp_config(
-                            &acct, proto, &ep, family, mtu, 0, 0,
-                        ) {
-                            Ok(y) => y,
-                            Err(e) => {
-                                push_log(&logs, format!("scan: 渲染 {ep} 失败: {e}"));
-                                continue;
-                            }
-                        };
-                        match xcore::xcore::service::XcoreService::start_isolated(&yaml, 0) {
-                            Ok(mut svc) => {
-                                let api = svc.api_addr.map(|a| a.port()).unwrap_or(0);
-                                let r = if api == 0 {
-                                    Err("xcore api not bound".into())
-                                } else {
-                                    crate::delay::measure_delay(
-                                        api,
-                                        "WARP",
-                                        "http://www.gstatic.com/generate_204",
-                                        3000,
-                                    )
-                                };
-                                svc.stop();
-                                r
-                            }
-                            Err(e) => Err(e),
-                        }
-                    } else {
-                        scan_endpoint_via_mihomo(&acct, proto, &ep, family, mtu, &bin, &scan_dir, &logs)
-                    };
-                    #[cfg(not(feature = "xcore"))]
                     let res = scan_endpoint_via_mihomo(
                         &acct, proto, &ep, family, mtu, &bin, &scan_dir, &logs,
                     );
@@ -928,53 +858,8 @@ pub fn with_temp_warp<T>(
         TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir underlay dir: {e}"))?;
-    #[cfg(feature = "xcore")]
-    let use_xcore = prefer_xcore_for_warp(proto);
     let mut last_err = String::new();
     for ep in candidates.iter().take(2) {
-        #[cfg(feature = "xcore")]
-        if use_xcore {
-            let yaml = match warpconf::render_warp_config(&acct, proto, ep, family, 1280, 0, 0) {
-                Ok(y) => y,
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            };
-            let mut svc = match xcore::xcore::service::XcoreService::start_isolated(&yaml, 0) {
-                Ok(s) => s,
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            };
-            let mixed = svc.socks_addr.port();
-            let api = svc.api_addr.map(|a| a.port()).unwrap_or(0);
-            log(&format!(
-                "temporary X-Core WARP underlay via {ep} ({})",
-                proto.name()
-            ));
-            if api == 0
-                || crate::delay::measure_delay(
-                    api,
-                    "WARP",
-                    "http://www.gstatic.com/generate_204",
-                    6000,
-                )
-                .is_err()
-            {
-                svc.stop();
-                last_err = format!("underlay {ep} health failed");
-                continue;
-            }
-            let res = f(mixed);
-            svc.stop();
-            match res {
-                Ok(v) => return Ok(v),
-                Err(e) => last_err = e,
-            }
-            continue;
-        }
         let mixed = free_port();
         let api = free_port();
         if mixed == 0 || api == 0 || mixed == api {
@@ -1068,169 +953,4 @@ mod tests {
         assert_eq!(uniq.len(), list.len());
     }
 
-    #[test]
-    #[ignore]
-    fn live_xcore_temp_warp_and_speed_without_mihomo() {
-        let missing = Path::new(r"D:\work\xhwarp\__no_mihomo__\mihomo.exe");
-        let work = std::env::temp_dir().join(format!("xehn-m1-live-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&work);
-        let mut logs = Vec::new();
-        let code = with_temp_warp(
-            WarpProto::Wg,
-            "v4",
-            missing,
-            &work,
-            &mut |m| logs.push(m.to_string()),
-            |port| {
-                let out = std::process::Command::new("curl.exe")
-                    .args([
-                        "-sS",
-                        "-m",
-                        "10",
-                        "-x",
-                        &format!("http://127.0.0.1:{port}"),
-                        "-o",
-                        "NUL",
-                        "-w",
-                        "%{http_code}",
-                        "http://www.gstatic.com/generate_204",
-                    ])
-                    .output()
-                    .map_err(|e| e.to_string())?;
-                Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-            },
-        )
-        .expect("with_temp_warp via xcore must work without mihomo.exe");
-        eprintln!("with_temp_warp logs: {logs:?}, gstatic={code}");
-        assert_eq!(code, "204");
-
-        let (_p, acct) = ensure_account(&mut |m| eprintln!("acct: {m}")).expect("acct");
-        let cands = ranked_candidates(WarpProto::Wg, "v4", "");
-        let mbps = measure_endpoint_speed(&acct, WarpProto::Wg, "v4", &cands[0], 1280, missing, &work);
-        eprintln!("measure_endpoint_speed({}) = {mbps:.1} Mbps", cands[0]);
-        assert!(mbps > 1.0, "expected >1 Mbps over xcore WG, got {mbps}");
-        let _ = std::fs::remove_dir_all(&work);
-    }
-
-    #[test]
-    #[ignore]
-    #[cfg(feature = "xcore")]
-    fn live_masque_h3_4443_throughput_check() {
-        let (_p, acct) = ensure_account(&mut |m| eprintln!("acct: {m}")).expect("acct");
-        for ep in ["162.159.198.2:4443", "162.159.198.1:8443"] {
-            let yaml = warpconf::render_warp_config(&acct, WarpProto::Masque, ep, "v4", 1280, 0, 0)
-                .expect("render");
-            let mut svc = xcore::xcore::service::XcoreService::start_isolated(&yaml, 0).expect("svc");
-            let mixed = svc.socks_addr.port();
-            let api = svc.api_addr.map(|a| a.port()).unwrap_or(0);
-            let d = crate::delay::measure_delay(api, "WARP", "http://www.gstatic.com/generate_204", 15_000);
-            let speed = if d.is_ok() {
-                let out = std::process::Command::new("curl.exe")
-                    .args([
-                        "-sS", "-L", "--http1.1", "-m", "10",
-                        "-H", "Referer: https://speed.cloudflare.com",
-                        "-x", &format!("http://127.0.0.1:{mixed}"),
-                        "-o", "NUL", "-w", "%{http_code} %{speed_download}",
-                        "https://speed.cloudflare.com/__down?bytes=5000000",
-                    ])
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .unwrap_or_default();
-                out
-            } else {
-                String::new()
-            };
-            eprintln!("XCORE_MASQUE_H3 ep={ep} delay={d:?} speed=[{speed}]");
-            svc.stop();
-        }
-    }
-
-    #[test]
-    #[ignore]
-    #[cfg(feature = "xcore")]
-    fn live_all_six_warp_protocols_on_xcore() {
-        let (_p, acct) = ensure_account(&mut |m| eprintln!("acct: {m}")).expect("acct");
-        let protos = [
-            WarpProto::Wg,
-            WarpProto::Awg,
-            WarpProto::Gool,
-            WarpProto::Masque,
-            WarpProto::MasqueH2,
-            WarpProto::MasqueMm,
-        ];
-        for proto in protos {
-            let cands = ranked_candidates(proto, "v4", "");
-            let limit = if proto.is_masque() { 6 } else { 2 };
-            let mut ep_ok = false;
-            for ep in cands.iter().take(limit) {
-                let yaml = match warpconf::render_warp_config(&acct, proto, ep, "v4", 1280, 0, 0) {
-                    Ok(y) => y,
-                    Err(e) => {
-                        eprintln!("PROTO={} ep={} render_err={e}", proto.key(), ep);
-                        continue;
-                    }
-                };
-                let mut svc = match xcore::xcore::service::XcoreService::start_isolated(&yaml, 0) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("PROTO={} ep={} start_err={e}", proto.key(), ep);
-                        continue;
-                    }
-                };
-                let mixed = svc.socks_addr.port();
-                let api = svc.api_addr.map(|a| a.port()).unwrap_or(0);
-                let t0 = Instant::now();
-                let d = crate::delay::measure_delay(
-                    api,
-                    "WARP",
-                    "http://www.gstatic.com/generate_204",
-                    20_000,
-                );
-                match d {
-                    Ok(ms) => {
-                        let out = std::process::Command::new("curl.exe")
-                            .args([
-                                "-sS",
-                                "-m",
-                                "10",
-                                "-x",
-                                &format!("http://127.0.0.1:{mixed}"),
-                                "-o",
-                                "NUL",
-                                "-w",
-                                "%{http_code} %{time_total}",
-                                "https://www.cloudflare.com/cdn-cgi/trace",
-                            ])
-                            .output()
-                            .ok();
-                        let trace_stat = out
-                            .as_ref()
-                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                            .unwrap_or_default();
-                        let speed = curl_speed(mixed) * 8.0 / 1e6;
-                        eprintln!(
-                            "PROTO={} ep={} OK delay={}ms total={}ms cf_https=[{}] 1stream={:.1}Mbps",
-                            proto.key(),
-                            ep,
-                            ms,
-                            t0.elapsed().as_millis(),
-                            trace_stat,
-                            speed
-                        );
-                        ep_ok = true;
-                        svc.stop();
-                        break;
-                    }
-                    Err(e) => {
-                        eprintln!("PROTO={} ep={} FAIL delay_err={e} ({}ms)", proto.key(), ep, t0.elapsed().as_millis());
-                        svc.stop();
-                    }
-                }
-            }
-            if !ep_ok {
-                eprintln!("PROTO={} ALL_FAILED", proto.key());
-            }
-        }
-    }
 }

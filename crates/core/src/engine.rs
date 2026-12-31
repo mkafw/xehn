@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::config::{RenderOptions, render_subscription_config};
 use crate::drivers::{
     DirectExit, MihomoExit, MihomoSpec, OpenVpnExit, OpenVpnExitConfig, ProbeTarget, PsiphonExit,
-    PsiphonExitConfig, StubExit, WarpExit, XCoreExit,
+    PsiphonExitConfig, StubExit, WarpExit,
 };
 use crate::geo;
 use crate::mihomo;
@@ -131,9 +131,6 @@ pub struct Engine {
     /// probe, fall back to the legacy mihomo exit (direct / subscription)
     /// instead of failing the connect.
     pub warp_fallback: bool,
-    /// WARP wg/awg is running natively on X-Core (Mihomo slot); first connect
-    /// needs a longer budget for WG handshake + DNS over the tunnel.
-    pub xcore_native_warp: bool,
 }
 
 /// Load a subscription from `path`, parse it and render the subscription-mode
@@ -274,44 +271,8 @@ pub fn with_subscription_underlay<T>(
     log: &mut dyn FnMut(&str),
     mut f: impl FnMut(u16) -> Result<T, String>,
 ) -> Result<T, String> {
-    let force_mihomo = !cfg!(feature = "xcore")
-        || std::env::var("XEHN_CORE").is_ok_and(|v| v.eq_ignore_ascii_case("mihomo"));
-    #[cfg(feature = "xcore")]
-    if !force_mihomo {
-        let (yaml, active, source) = render_subscription_underlay_yaml(settings, 0, 0)?;
-        match xcore::xcore::service::XcoreService::start_isolated(&yaml, 0) {
-            Ok(mut svc) => {
-                let mixed = svc.socks_addr.port();
-                let api = svc.api_addr.map(|a| a.port()).unwrap_or(0);
-                log(&format!(
-                    "temporary X-Core subscription underlay via {active} ({source})"
-                ));
-                if api == 0 {
-                    svc.stop();
-                    return Err("subscription underlay api not bound".into());
-                }
-                if let Err(e) = crate::delay::measure_delay(
-                    api,
-                    "SUB-EXIT",
-                    "http://www.gstatic.com/generate_204",
-                    6000,
-                ) {
-                    svc.stop();
-                    return Err(format!("subscription underlay {active} not healthy: {e}"));
-                }
-                let out = f(mixed);
-                svc.stop();
-                return out;
-            }
-            Err(e) if mihomo_bin.is_file() => {
-                log(&format!(
-                    "xcore subscription underlay unavailable ({e}); falling back to mihomo"
-                ));
-            }
-            Err(e) => return Err(format!("xcore subscription underlay failed: {e}")),
-        }
-    }
-    let _ = force_mihomo;
+    let _ = log;
+    let _ = settings;
     use crate::sidecar::{ReadyProbe, Sidecar, SidecarSpec};
     let mixed = free_tcp_port();
     let api = free_tcp_port();
@@ -414,12 +375,6 @@ impl Engine {
         let mut config_error: Option<String> = None;
         let mut subscription: Option<SubscriptionInfo> = None;
         let settings = crate::settings::Settings::load();
-        let use_xcore = cfg!(feature = "xcore")
-            && match std::env::var("XEHN_CORE") {
-                Ok(v) if v.eq_ignore_ascii_case("mihomo") => false,
-                Ok(v) if v.eq_ignore_ascii_case("xcore") => true,
-                _ => settings.core_engine.eq_ignore_ascii_case("xcore"),
-            };
         let mut template = settings.render_options(geo_ready, geo_ip_trusted);
         template.mixed_port = cfg.mixed_port;
         template.api_port = cfg.api_port;
@@ -436,7 +391,6 @@ impl Engine {
         let mut warp_active = false;
         let mut warp_info: Option<String> = None;
         let mut warp_yaml: Option<String> = None;
-        let mut xcore_warp_yaml: Option<String> = None;
         let mut warp_rotate: Option<WarpRotateArgs> = None;
         let mut psiphon_parts: Option<(PathBuf, PathBuf, u16, u16, WarpProto, String)> = None;
         let mut openvpn_parts: Option<(Vec<crate::vpngate::VpnGateNode>, WarpProto, String)> = None;
@@ -641,7 +595,7 @@ impl Engine {
         // Product path: settings.conn_mode = "warp" (the default) drives the
         // WARP exit. A subscription test file (XEHN_SUB_FILE) keeps the legacy
         // mihomo path unless XEHN_WARP=1 explicitly asks for WARP.
-        let mut warp_requested = env_warp || (cfg.warp_mode && !has_sub_env);
+        let warp_requested = env_warp || (cfg.warp_mode && !has_sub_env);
         if warp_requested && config_error.is_none() {
             let proto = match std::env::var("XEHN_WARP_PROTO") {
                 Ok(v) if !v.trim().is_empty() => WarpProto::parse(&v),
@@ -880,17 +834,6 @@ impl Engine {
                             warp_yaml = Some(wy);
                             psiphon_parts = new_psiphon;
                             openvpn_parts = new_openvpn;
-                            // X-Core natively runs all 6 WARP protocols (WG,
-                            // AWG, GOOL, MASQUE H3, MASQUE H2, MASQUE-in-MASQUE).
-                            // Psiphon and OpenVPN stay on their dedicated exits
-                            // until M3/M5.2.
-                            if use_xcore && !want_psiphon && !want_openvpn {
-                                log::info!("xcore: native WARP {} via X-Core", proto.name());
-                                xcore_warp_yaml = warp_yaml.take();
-                                warp_active = false;
-                                warp_requested = false;
-                                target_exit = ExitKind::Mihomo;
-                            }
                             if !ranked.is_empty() {
                                 warp_rotate = Some((
                                     acct.clone(),
@@ -944,9 +887,7 @@ impl Engine {
                     target: ProbeTarget {
                         url: target_url.clone(),
                     },
-                })
-                .with_xcore(use_xcore)
-                .with_tun(template.tun_mode, &template.tun_device, template.mtu);
+                });
                 if sub_chained {
                     exit.set_health_group("SUB-EXIT");
                     if let Some(tpl) = sub_openvpn_template.take() {
@@ -982,9 +923,7 @@ impl Engine {
                     region: cfg.psiphon_region.clone(),
                     socks_port,
                     underlay_port,
-                })
-                .with_xcore(use_xcore)
-                .with_tun(template.tun_mode, &template.tun_device, template.mtu);
+                });
                 if sub_chained {
                     exit.set_health_group("SUB-EXIT");
                 } else {
@@ -1025,12 +964,8 @@ impl Engine {
                 "Psiphon 出口未启用（需开启赛风出口并具备 psiphon.exe/client.config）",
             )));
         }
-        let xcore_native_warp = xcore_warp_yaml.is_some();
-        // mihomo needs its own `tun:` section in the YAML; X-Core builds the
-        // wintun adapter natively and ignores the section. Add it once here so
-        // both the mihomo path and the X-Core fallback can run TUN.
-        let base_for_mihomo = xcore_warp_yaml.unwrap_or(base_yaml);
-        let mihomo_yaml = warpconf::with_tun_section(&base_for_mihomo, &template);
+        let _ = warp_rotate;
+        let mihomo_yaml = warpconf::with_tun_section(&base_yaml, &template);
         let mihomo_spec = MihomoSpec {
             binary,
             work_dir: cfg.work_dir.clone(),
@@ -1040,40 +975,10 @@ impl Engine {
             gogc: cfg.gogc.clone(),
             gomemlimit: cfg.gomemlimit.clone(),
         };
-        if use_xcore {
-            let mut exit = XCoreExit::new(
-                mihomo_spec.clone(),
-                ProbeTarget {
-                    url: target_url.clone(),
-                },
-            )
-            .with_tun(template.tun_mode, &template.tun_device, template.mtu);
-            if let Some((acct, proto, family, mtu, mp, ap, cands)) = warp_rotate.take() {
-                exit = exit.with_rotation(
-                    acct,
-                    proto,
-                    family,
-                    mtu,
-                    mp,
-                    ap,
-                    cands,
-                    template.clone(),
-                );
-            }
-            if std::env::var("XEHN_CORE_FALLBACK").as_deref() != Ok("0") {
-                exit = exit.with_fallback(Box::new(MihomoExit::new(
-                    mihomo_spec,
-                    ProbeTarget { url: target_url },
-                )));
-            }
-            log::info!("engine: X-Core backend enabled (XEHN_CORE=xcore)");
-            exits.push(Box::new(exit) as Box<dyn ExitDriver>);
-        } else {
-            exits.push(Box::new(MihomoExit::new(
-                mihomo_spec,
-                ProbeTarget { url: target_url },
-            )));
-        }
+        exits.push(Box::new(MihomoExit::new(
+            mihomo_spec,
+            ProbeTarget { url: target_url },
+        )));
         log::info!(
             "engine: outbound layer ready (core dir {:?}, work dir {}, ports {}/{})",
             cfg.core_dir,
@@ -1093,7 +998,6 @@ impl Engine {
             warp_info,
             target_exit,
             warp_fallback: std::env::var("XEHN_WARP_FALLBACK").as_deref() == Ok("1"),
-            xcore_native_warp,
         }
     }
 
@@ -1161,15 +1065,6 @@ impl Engine {
                 }
                 Err(e) => Err(e),
             }
-        } else if self.xcore_native_warp {
-            let saved = self.manager.retry;
-            self.manager.retry = RetryPolicy {
-                attempts: 3,
-                per_attempt: Duration::from_secs(20),
-            };
-            let res = self.manager.switch_to(ExitKind::Mihomo, log);
-            self.manager.retry = saved;
-            res
         } else {
             self.manager.switch_to(ExitKind::Mihomo, log)
         }
