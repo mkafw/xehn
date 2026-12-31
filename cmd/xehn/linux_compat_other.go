@@ -13,3 +13,12 @@ func dnsGuardPath() string                  { return "" }
 func guardHostDNS(_ string)                 {}
 func restoreHostDNS()                       {}
 func dnsGuardSummary() string               { return "unsupported on this platform" }
+
+func tr(s string) string { return s }
+
+func shortVersion() string {
+	if v := resolveVersion(); v != "dev" {
+		return "v" + v
+	}
+	return "dev"
+}
