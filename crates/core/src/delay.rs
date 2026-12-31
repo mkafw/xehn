@@ -52,6 +52,24 @@ fn local_http_get(port: u16, path_and_query: &str, timeout: Duration) -> Result<
     Ok((status, body.to_string()))
 }
 
+/// Poll `local_http_get` retrying briefly when mihomo returns 404 right after
+/// startup (`/version` answers ~50 ms before proxy routes finish registering).
+fn local_http_get_wait_routes(
+    port: u16,
+    path_and_query: &str,
+    budget: Duration,
+) -> Result<(u16, String), String> {
+    let mut attempts = 0u32;
+    loop {
+        let (status, body) = local_http_get(port, path_and_query, budget)?;
+        if status != 404 || attempts >= 10 {
+            return Ok((status, body));
+        }
+        attempts += 1;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Measure the delay of proxy `name` via the running mihomo API on `api_port`.
 /// Returns milliseconds; timeout / refused / HTTP error map to a message.
 pub fn measure_delay(
@@ -68,7 +86,7 @@ pub fn measure_delay(
     );
     let started = Instant::now();
     let budget = Duration::from_millis(timeout_ms as u64 + 2000);
-    let (status, body) = local_http_get(api_port, &path, budget)?;
+    let (status, body) = local_http_get_wait_routes(api_port, &path, budget)?;
     if status == 200 {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
             && let Some(ms) = v.get("delay").and_then(|d| d.as_u64())
@@ -103,7 +121,7 @@ pub fn group_delay(
         pct_encode(test_url)
     );
     let budget = Duration::from_millis(timeout_ms as u64 + 20_000);
-    let (status, body) = local_http_get(api_port, &path, budget)?;
+    let (status, body) = local_http_get_wait_routes(api_port, &path, budget)?;
     if status != 200 {
         return Err(format!(
             "group delay HTTP {status}: {}",
