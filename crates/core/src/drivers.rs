@@ -223,6 +223,17 @@ impl ExitDriver for MihomoExit {
             // finish its initial load after the adapter is up.
             std::thread::sleep(Duration::from_millis(350));
         }
+        // `/version` answers ~25 ms before mihomo binds `mixed-port`; wait
+        // for the inbound listener before `health()` probes it.
+        if self.spec.mixed_port > 0 {
+            let port_deadline = Instant::now() + Duration::from_secs(3);
+            while !xehnext_sys::proc::port_accepts(self.spec.mixed_port) {
+                if !self.sidecar.is_running() || Instant::now() >= port_deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
         Ok(())
     }
     fn stop(&mut self, log: &mut dyn FnMut(&str)) {
