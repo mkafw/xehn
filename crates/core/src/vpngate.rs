@@ -356,7 +356,7 @@ fn profile_transport(b64: &str) -> (u16, String) {
 /// ureq only when curl.exe is unavailable.
 fn fetch_raw(timeout: Duration, proxy_port: Option<u16>) -> Result<String, String> {
     let secs = timeout.as_secs().max(1).to_string();
-    let mut cmd = std::process::Command::new("curl.exe");
+    let mut cmd = std::process::Command::new(crate::paths::curl_bin_name());
     cmd.args([
         "-sS",
         "--http1.1",
@@ -364,7 +364,7 @@ fn fetch_raw(timeout: Duration, proxy_port: Option<u16>) -> Result<String, Strin
         &secs,
         "-L",
         "-A",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) xehn/0.1",
+        "Mozilla/5.0 (X11; Linux x86_64) xehn/0.1",
     ]);
     if let Some(port) = proxy_port {
         cmd.args(["-x", &format!("http://127.0.0.1:{port}")]);
@@ -375,12 +375,7 @@ fn fetch_raw(timeout: Duration, proxy_port: Option<u16>) -> Result<String, Strin
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::paths::hide_window(&mut cmd);
     match cmd.output() {
         Ok(out) if out.status.success() && !out.stdout.is_empty() => {
             let mut bytes = out.stdout;
@@ -1585,7 +1580,7 @@ fn parse_asn_num(s: &str) -> Option<i64> {
 }
 
 fn curl_text(proxy_port: u16, args: &[&str], timeout_secs: u32) -> Option<String> {
-    let mut cmd = std::process::Command::new("curl.exe");
+    let mut cmd = std::process::Command::new(crate::paths::curl_bin_name());
     cmd.args([
         "-sS",
         "-L",
@@ -1599,12 +1594,7 @@ fn curl_text(proxy_port: u16, args: &[&str], timeout_secs: u32) -> Option<String
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::paths::hide_window(&mut cmd);
     let out = cmd.output().ok()?;
     if !out.status.success() || out.stdout.is_empty() {
         return None;
@@ -1858,6 +1848,61 @@ fn parse_batch_candidates(nodes: &[VpnGateNode]) -> Vec<(String, usize, OvpnProf
     parsed
 }
 
+fn probe_wave_via_mihomo(
+    wave: &[(String, usize, OvpnProfile)],
+    mihomo_bin: &std::path::Path,
+    work_dir: &std::path::Path,
+    render_front: &mut impl FnMut(u16, u16) -> Result<(String, String), String>,
+    log: &mut dyn FnMut(&str),
+) -> Result<std::collections::HashMap<String, i64>, String> {
+    use crate::sidecar::{ReadyProbe, Sidecar, SidecarSpec};
+    let dir = work_dir.join("vpngate-probe");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir probe dir: {e}"))?;
+    let mixed = free_probe_port();
+    let api = free_probe_port();
+    if mixed == 0 || api == 0 || mixed == api {
+        return Err("no free probe port".into());
+    }
+    let (front_yaml, front) = render_front(mixed, api)?;
+    let cfg = build_batch_probe_yaml(&front_yaml, &front, wave)?;
+    crate::mihomo::write_config_atomic(&dir, &cfg)?;
+
+    let mut spec = SidecarSpec::new("mihomo-ovpn-probe", mihomo_bin.to_path_buf());
+    spec.args = vec!["-d".into(), dir.to_string_lossy().into_owned()];
+    spec.cwd = Some(dir.clone());
+    spec.log_path = Some(dir.join("mihomo.log"));
+    spec.ready = ReadyProbe::Http {
+        url: format!("http://127.0.0.1:{api}/version"),
+    };
+    spec.start_timeout = Duration::from_secs(8);
+    spec.stop_timeout = Duration::from_secs(4);
+    spec.ports = vec![mixed, api];
+    spec.env = vec![("SKIP_SYSTEM_IPV6_CHECK".into(), "1".into())];
+    let mut sidecar = Sidecar::new(spec);
+    sidecar
+        .start(&mut |_| {})
+        .map_err(|e| format!("probe core start failed: {e}"))?;
+    let warm = crate::delay::measure_delay(api, &front, OVPN_PROBE_URL, OVPN_BATCH_WARMUP_MS);
+    match &warm {
+        Ok(ms) => log(&format!(
+            "前置节点 {front} 已就绪（{ms} ms），并发测试 {} 个 OpenVPN 节点…",
+            wave.len()
+        )),
+        Err(e) => {
+            sidecar.stop(&mut |_| {});
+            return Err(format!("front warmup failed: {e}"));
+        }
+    }
+    let out = crate::delay::group_delay(
+        api,
+        OVPN_PROBE_GROUP,
+        OVPN_PROBE_URL,
+        OVPN_BATCH_TIMEOUT_MS,
+    );
+    sidecar.stop(&mut |_| {});
+    out
+}
+
 fn run_batch_probe_waves(
     nodes: &mut [VpnGateNode],
     parsed: &[(String, usize, OvpnProfile)],
@@ -1866,14 +1911,14 @@ fn run_batch_probe_waves(
     log: &mut dyn FnMut(&str),
     mut render_front: impl FnMut(u16, u16) -> Result<(String, String), String>,
 ) -> Result<(usize, usize), String> {
-    use crate::sidecar::{ReadyProbe, Sidecar, SidecarSpec};
     let force_mihomo = std::env::var("XEHN_CORE")
         .is_ok_and(|v| v.eq_ignore_ascii_case("mihomo"));
     let mut ok_total = 0usize;
     let mut fail_total = 0usize;
     for wave in parsed.chunks(OVPN_BATCH_MAX) {
         let wave_has_crypt_v2 = wave.iter().any(|(_, _, p)| !p.tls_crypt_v2.trim().is_empty());
-        let use_xcore = !force_mihomo && !wave_has_crypt_v2;
+        let use_xcore = cfg!(feature = "xcore") && !force_mihomo && !wave_has_crypt_v2;
+        #[cfg(feature = "xcore")]
         let res = if use_xcore {
             let (front_yaml, front) = render_front(0, 0)?;
             let cfg = build_batch_probe_yaml(&front_yaml, &front, wave)?;
@@ -1905,52 +1950,12 @@ fn run_batch_probe_waves(
             svc.stop();
             out
         } else {
-            let dir = work_dir.join("vpngate-probe");
-            std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir probe dir: {e}"))?;
-            let mixed = free_probe_port();
-            let api = free_probe_port();
-            if mixed == 0 || api == 0 || mixed == api {
-                return Err("no free probe port".into());
-            }
-            let (front_yaml, front) = render_front(mixed, api)?;
-            let cfg = build_batch_probe_yaml(&front_yaml, &front, wave)?;
-            crate::mihomo::write_config_atomic(&dir, &cfg)?;
-
-            let mut spec = SidecarSpec::new("mihomo-ovpn-probe", mihomo_bin.to_path_buf());
-            spec.args = vec!["-d".into(), dir.to_string_lossy().into_owned()];
-            spec.cwd = Some(dir.clone());
-            spec.log_path = Some(dir.join("mihomo.log"));
-            spec.ready = ReadyProbe::Http {
-                url: format!("http://127.0.0.1:{api}/version"),
-            };
-            spec.start_timeout = Duration::from_secs(8);
-            spec.stop_timeout = Duration::from_secs(4);
-            spec.ports = vec![mixed, api];
-            spec.env = vec![("SKIP_SYSTEM_IPV6_CHECK".into(), "1".into())];
-            let mut sidecar = Sidecar::new(spec);
-            sidecar
-                .start(&mut |_| {})
-                .map_err(|e| format!("probe core start failed: {e}"))?;
-            let warm =
-                crate::delay::measure_delay(api, &front, OVPN_PROBE_URL, OVPN_BATCH_WARMUP_MS);
-            match &warm {
-                Ok(ms) => log(&format!(
-                    "前置节点 {front} 已就绪（{ms} ms），并发测试 {} 个 OpenVPN 节点…",
-                    wave.len()
-                )),
-                Err(e) => {
-                    sidecar.stop(&mut |_| {});
-                    return Err(format!("front warmup failed: {e}"));
-                }
-            }
-            let out = crate::delay::group_delay(
-                api,
-                OVPN_PROBE_GROUP,
-                OVPN_PROBE_URL,
-                OVPN_BATCH_TIMEOUT_MS,
-            );
-            sidecar.stop(&mut |_| {});
-            out
+            probe_wave_via_mihomo(wave, mihomo_bin, work_dir, &mut render_front, log)
+        };
+        #[cfg(not(feature = "xcore"))]
+        let res = {
+            let _ = use_xcore;
+            probe_wave_via_mihomo(wave, mihomo_bin, work_dir, &mut render_front, log)
         };
         match res {
             Ok(map) => {
@@ -2123,6 +2128,7 @@ mod tests {
 
     #[test]
     #[ignore]
+    #[cfg(feature = "xcore")]
     fn live_vpngate_batch_probe_and_connect_via_xcore_warp() {
         let missing = std::path::Path::new(r"D:\work\xhwarp\__no_mihomo__\mihomo.exe");
         let work = std::env::temp_dir().join(format!("xehn-m3-vg-{}", std::process::id()));

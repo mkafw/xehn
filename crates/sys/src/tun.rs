@@ -208,6 +208,48 @@ mod win {
 #[cfg(windows)]
 pub use win::{list_own_tun_adapters, reap_own_tun_adapters};
 
+#[cfg(not(windows))]
+pub fn list_own_tun_adapters(prefixes: &[&str]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return Ok(out);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_own_tun_alias(&name, prefixes) && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(not(windows))]
+pub fn reap_own_tun_adapters(
+    _wintun_dll: Option<&Path>,
+    prefixes: &[&str],
+    log: &mut dyn FnMut(&str),
+) -> usize {
+    let stale = match list_own_tun_adapters(prefixes) {
+        Ok(list) => list,
+        Err(e) => {
+            log(&format!("tun-reap: enumerate failed: {e}"));
+            return 0;
+        }
+    };
+    let mut reaped = 0usize;
+    for name in stale {
+        let ok = std::process::Command::new("ip")
+            .args(["link", "delete", &name])
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            log(&format!("tun-reap: removed residual adapter {name}"));
+            reaped += 1;
+        }
+    }
+    reaped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

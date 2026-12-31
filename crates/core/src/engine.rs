@@ -274,8 +274,9 @@ pub fn with_subscription_underlay<T>(
     log: &mut dyn FnMut(&str),
     mut f: impl FnMut(u16) -> Result<T, String>,
 ) -> Result<T, String> {
-    let force_mihomo = std::env::var("XEHN_CORE")
-        .is_ok_and(|v| v.eq_ignore_ascii_case("mihomo"));
+    let force_mihomo = !cfg!(feature = "xcore")
+        || std::env::var("XEHN_CORE").is_ok_and(|v| v.eq_ignore_ascii_case("mihomo"));
+    #[cfg(feature = "xcore")]
     if !force_mihomo {
         let (yaml, active, source) = render_subscription_underlay_yaml(settings, 0, 0)?;
         match xcore::xcore::service::XcoreService::start_isolated(&yaml, 0) {
@@ -310,6 +311,7 @@ pub fn with_subscription_underlay<T>(
             Err(e) => return Err(format!("xcore subscription underlay failed: {e}")),
         }
     }
+    let _ = force_mihomo;
     use crate::sidecar::{ReadyProbe, Sidecar, SidecarSpec};
     let mixed = free_tcp_port();
     let api = free_tcp_port();
@@ -361,8 +363,8 @@ impl Engine {
         let binary = cfg
             .core_dir
             .clone()
-            .map(|d| d.join("mihomo.exe"))
-            .unwrap_or_else(|| PathBuf::from("mihomo.exe"));
+            .map(|d| d.join(crate::paths::mihomo_bin_name()))
+            .unwrap_or_else(|| PathBuf::from(crate::paths::mihomo_bin_name()));
         // Geo readiness: size floor first, then the mihomo `-t` parse check
         // (Go validateGeoOnStart). A geoip.metadb that passes the floor but
         // fails to parse disables only the GEOIP rule.
@@ -412,11 +414,12 @@ impl Engine {
         let mut config_error: Option<String> = None;
         let mut subscription: Option<SubscriptionInfo> = None;
         let settings = crate::settings::Settings::load();
-        let use_xcore = match std::env::var("XEHN_CORE") {
-            Ok(v) if v.eq_ignore_ascii_case("mihomo") => false,
-            Ok(v) if v.eq_ignore_ascii_case("xcore") => true,
-            _ => settings.core_engine.eq_ignore_ascii_case("xcore"),
-        };
+        let use_xcore = cfg!(feature = "xcore")
+            && match std::env::var("XEHN_CORE") {
+                Ok(v) if v.eq_ignore_ascii_case("mihomo") => false,
+                Ok(v) if v.eq_ignore_ascii_case("xcore") => true,
+                _ => settings.core_engine.eq_ignore_ascii_case("xcore"),
+            };
         let mut template = settings.render_options(geo_ready, geo_ip_trusted);
         template.mixed_port = cfg.mixed_port;
         template.api_port = cfg.api_port;
@@ -511,8 +514,8 @@ impl Engine {
                                     let bin = cfg
                                         .core_dir
                                         .clone()
-                                        .map(|d| d.join("mihomo.exe"))
-                                        .unwrap_or_else(|| PathBuf::from("mihomo.exe"));
+                                        .map(|d| d.join(crate::paths::mihomo_bin_name()))
+                                        .unwrap_or_else(|| PathBuf::from(crate::paths::mihomo_bin_name()));
                                     let work = cfg.work_dir.clone();
                                     let res = with_subscription_underlay(
                                         &settings,
@@ -744,8 +747,8 @@ impl Engine {
                                     let bin = cfg
                                         .core_dir
                                         .clone()
-                                        .map(|d| d.join("mihomo.exe"))
-                                        .unwrap_or_else(|| PathBuf::from("mihomo.exe"));
+                                        .map(|d| d.join(crate::paths::mihomo_bin_name()))
+                                        .unwrap_or_else(|| PathBuf::from(crate::paths::mihomo_bin_name()));
                                     let work = cfg.work_dir.clone();
                                     let res = warpreg::with_temp_warp(
                                         proto,

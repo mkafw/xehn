@@ -8,12 +8,6 @@
 use std::path::Path;
 use std::process::Command;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 /// Minimum size of each geo asset (512 KiB, same floor as Go).
 pub const GEO_SIZE_FLOOR: u64 = 512 * 1024;
 
@@ -49,9 +43,56 @@ pub fn geo_data_ready(dir: &Path) -> bool {
     big_enough(dir, "geosite.dat") && big_enough(dir, "geoip.dat")
 }
 
-/// Validate the Geo databases directly with X-Core (`geosite.dat` +
-/// `geoip.dat`), falling back to `mihomo -t` only when `geoip.dat` is absent
-/// and a `geoip.metadb` + mihomo binary pair is present.
+#[cfg(not(feature = "xcore"))]
+fn validate_protobuf_dat(bytes: &[u8]) -> Result<(), String> {
+    let mut pos = 0usize;
+    let mut entries = 0usize;
+    while pos < bytes.len() {
+        let mut tag = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = *bytes.get(pos).ok_or("truncated varint tag")?;
+            pos += 1;
+            tag |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift >= 64 {
+                return Err("varint tag overflow".into());
+            }
+        }
+        if tag == 0 || (tag & 0x7) != 2 {
+            return Err("invalid protobuf entry wire type".into());
+        }
+        let mut len = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = *bytes.get(pos).ok_or("truncated entry length")?;
+            pos += 1;
+            len |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift >= 64 {
+                return Err("entry length overflow".into());
+            }
+        }
+        let len_usize = usize::try_from(len).map_err(|_| "entry length out of range")?;
+        if pos.checked_add(len_usize).is_none_or(|end| end > bytes.len()) {
+            return Err("truncated protobuf entry".into());
+        }
+        pos += len_usize;
+        entries += 1;
+    }
+    if entries == 0 {
+        return Err("empty protobuf dat".into());
+    }
+    Ok(())
+}
+
+/// Validate the Geo databases (`geosite.dat` + `geoip.dat` / `geoip.metadb`).
 pub fn geo_data_valid(dir: &Path, mihomo_bin: &Path) -> Result<(), String> {
     if !geo_data_ready(dir) {
         return Err("geo 数据缺失或文件过小".into());
@@ -59,13 +100,22 @@ pub fn geo_data_valid(dir: &Path, mihomo_bin: &Path) -> Result<(), String> {
     let geosite_path = dir.join("geosite.dat");
     let geosite_bytes = std::fs::read(&geosite_path)
         .map_err(|e| format!("读取 geosite.dat 失败: {e}"))?;
+    #[cfg(feature = "xcore")]
     xcore::xcore::geo::validate_geosite_dat(&geosite_bytes)
         .map_err(|e| format!("geosite.dat 校验失败: {e}"))?;
+    #[cfg(not(feature = "xcore"))]
+    validate_protobuf_dat(&geosite_bytes)
+        .map_err(|e| format!("geosite.dat 校验失败: {e}"))?;
+
     let geoip_dat = dir.join("geoip.dat");
     if geoip_dat.is_file() {
         let geoip_bytes = std::fs::read(&geoip_dat)
             .map_err(|e| format!("读取 geoip.dat 失败: {e}"))?;
+        #[cfg(feature = "xcore")]
         xcore::xcore::geo::validate_geoip_dat(&geoip_bytes)
+            .map_err(|e| format!("geoip.dat 校验失败: {e}"))?;
+        #[cfg(not(feature = "xcore"))]
+        validate_protobuf_dat(&geoip_bytes)
             .map_err(|e| format!("geoip.dat 校验失败: {e}"))?;
         return Ok(());
     }
@@ -80,8 +130,7 @@ pub fn geo_data_valid(dir: &Path, mihomo_bin: &Path) -> Result<(), String> {
         .arg(dir)
         .arg("-f")
         .arg(&probe);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    crate::paths::hide_window(&mut cmd);
     let out = cmd.output();
     let _ = std::fs::remove_file(&probe);
     let out = out.map_err(|e| format!("run mihomo -t: {e}"))?;
@@ -150,7 +199,7 @@ fn now_secs() -> u64 {
 }
 
 fn curl_bin() -> &'static str {
-    "curl.exe"
+    crate::paths::curl_bin_name()
 }
 
 fn curl_base(proxy: Option<u16>, timeout_secs: u32) -> Vec<String> {
@@ -186,11 +235,7 @@ fn run_curl(mut args: Vec<String>, timeout_secs: u64) -> Option<std::process::Ou
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::paths::hide_window(&mut cmd);
     let _ = &mut args;
     let _ = timeout_secs;
     cmd.output().ok()
@@ -475,6 +520,68 @@ pub fn ensure_geo_fresh(
     Err("规则数据检查失败：所有下载源都不可达".into())
 }
 
+/// Download and unpack the Linux/Windows `mihomo` binary (`v1.19.33`) into `dir`
+/// when it is missing. Mirrors Go `internal/core/download.go`.
+pub fn ensure_mihomo_present(
+    dir: &Path,
+    proxy: Option<u16>,
+    log: &mut dyn FnMut(&str),
+) -> Result<std::path::PathBuf, String> {
+    let bin = dir.join(crate::paths::mihomo_bin_name());
+    if bin.is_file() {
+        return Ok(bin);
+    }
+    if cfg!(windows) {
+        return Err(format!("Windows 请使用发行包内置的 {}", bin.display()));
+    }
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        _ => "amd64",
+    };
+    let ver = "v1.19.33";
+    let asset = format!("mihomo-linux-{arch}-{ver}.gz");
+    let raw_url = format!("https://github.com/MetaCubeX/mihomo/releases/download/{ver}/{asset}");
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建内核目录失败: {e}"))?;
+
+    let mut last_err = String::from("下载失败");
+    for mirror in ["ghfast.top", "gh-proxy.com", ""] {
+        let url = if mirror.is_empty() {
+            raw_url.clone()
+        } else {
+            format!("https://{mirror}/{raw_url}")
+        };
+        log(&format!("下载 mihomo {ver} ({arch}) -> {url}"));
+        let mut args = curl_base(proxy, 120);
+        args.push(url);
+        let Some(out) = run_curl(args, 120) else {
+            last_err = "执行 curl 失败".into();
+            continue;
+        };
+        if !out.status.success() || out.stdout.len() < 1024 * 1024 {
+            last_err = format!("{} 下载响应异常 ({} bytes)", if mirror.is_empty() { "github" } else { mirror }, out.stdout.len());
+            continue;
+        }
+        use std::io::Read;
+        let mut gz = flate2::read::GzDecoder::new(&out.stdout[..]);
+        let mut decoded = Vec::new();
+        if let Err(e) = gz.read_to_end(&mut decoded) {
+            last_err = format!("解压 gz 失败: {e}");
+            continue;
+        }
+        let tmp = dir.join(format!("{}.tmp", crate::paths::mihomo_bin_name()));
+        std::fs::write(&tmp, &decoded).map_err(|e| format!("写入内核失败: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        }
+        std::fs::rename(&tmp, &bin).map_err(|e| format!("安装内核失败: {e}"))?;
+        log(&format!("mihomo 已就绪: {}", bin.display()));
+        return Ok(bin);
+    }
+    Err(last_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,7 +644,7 @@ mod tests {
             out.extend_from_slice(data);
         }
         fn pb_varint(out: &mut Vec<u8>, num: u32, v: u64) {
-            varint(out, ((num as u64) << 3) | 0);
+            varint(out, (num as u64) << 3);
             varint(out, v);
         }
 

@@ -315,6 +315,7 @@ pub fn guard_dns(
     save_snapshot(snapshot_path, &snap)?;
     let v4 = vec![resolver_v4.to_string()];
     let v6 = vec![resolver_v6.to_string()];
+    #[allow(unused_mut)]
     let mut count = 0usize;
     #[cfg(windows)]
     for a in adapters.iter().filter(|a| adapter_has_resolvers(a)) {
@@ -352,6 +353,7 @@ pub fn restore_dns(snapshot_path: &Path) -> Result<(), String> {
     let Some(snap) = load_snapshot(snapshot_path) else {
         return Ok(());
     };
+    #[allow(unused_mut)]
     let mut first_err: Option<String> = None;
     #[cfg(windows)]
     for a in snap.adapters.iter().filter(|a| adapter_has_resolvers(a)) {

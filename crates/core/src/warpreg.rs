@@ -553,12 +553,64 @@ fn push_log(logs: &std::sync::Arc<Mutex<Vec<String>>>, line: String) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn scan_endpoint_via_mihomo(
+    acct: &WarpAccount,
+    proto: WarpProto,
+    ep: &str,
+    family: &str,
+    mtu: i32,
+    bin: &Path,
+    scan_dir: &Path,
+    logs: &std::sync::Arc<Mutex<Vec<String>>>,
+) -> Result<u64, String> {
+    let mixed = free_port();
+    let api = free_port();
+    if mixed == 0 || api == 0 || mixed == api {
+        return Err("no free scan port".into());
+    }
+    let yaml = match warpconf::render_warp_config(acct, proto, ep, family, mtu, mixed, api) {
+        Ok(y) => y,
+        Err(e) => {
+            push_log(logs, format!("scan: 渲染 {ep} 失败: {e}"));
+            return Err(e);
+        }
+    };
+    if let Err(e) = mihomo::write_config_atomic(scan_dir, &yaml) {
+        push_log(logs, format!("scan: 写配置失败: {e}"));
+        return Err(e);
+    }
+    let mut spec = SidecarSpec::new("mihomo-scan", bin.to_path_buf());
+    spec.args = vec!["-d".into(), scan_dir.to_string_lossy().into_owned()];
+    spec.cwd = Some(scan_dir.to_path_buf());
+    spec.log_path = Some(scan_dir.join("mihomo.log"));
+    spec.ready = ReadyProbe::Http {
+        url: format!("http://127.0.0.1:{api}/version"),
+    };
+    spec.start_timeout = Duration::from_secs(8);
+    spec.stop_timeout = Duration::from_secs(4);
+    spec.ports = vec![mixed, api];
+    spec.env = vec![("SKIP_SYSTEM_IPV6_CHECK".into(), "1".into())];
+    let mut sidecar = Sidecar::new(spec);
+    let r = match sidecar.start(&mut |_| {}) {
+        Ok(_) => crate::delay::measure_delay(
+            api,
+            "WARP",
+            "http://www.gstatic.com/generate_204",
+            3000,
+        ),
+        Err(e) => Err(e),
+    };
+    sidecar.stop(&mut |_| {});
+    r
+}
+
 /// Download speed through a running mixed port: `SPEED_STREAMS` concurrent
 /// range downloads against Cloudflare's speed endpoint (the same 4-stream
 /// steady-state probe the Go client uses to rank endpoints). Returns aggregate
 /// Mbps, or 0 when the probe could not run.
 fn curl_speed(port: u16) -> f64 {
-    let mut cmd = std::process::Command::new("curl.exe");
+    let mut cmd = std::process::Command::new(crate::paths::curl_bin_name());
     cmd.args([
         "-sS",
         "-L",
@@ -570,7 +622,7 @@ fn curl_speed(port: u16) -> f64 {
         "-x",
         &format!("http://127.0.0.1:{port}"),
         "-o",
-        "NUL",
+        crate::paths::null_device(),
         "-w",
         "%{http_code} %{speed_download}",
         SPEED_URL,
@@ -578,12 +630,7 @@ fn curl_speed(port: u16) -> f64 {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::paths::hide_window(&mut cmd);
     match cmd.output() {
         Ok(out) => {
             let s = String::from_utf8_lossy(&out.stdout);
@@ -599,7 +646,8 @@ fn curl_speed(port: u16) -> f64 {
 }
 
 fn prefer_xcore_for_warp(_proto: WarpProto) -> bool {
-    !std::env::var("XEHN_CORE").is_ok_and(|v| v.eq_ignore_ascii_case("mihomo"))
+    cfg!(feature = "xcore")
+        && !std::env::var("XEHN_CORE").is_ok_and(|v| v.eq_ignore_ascii_case("mihomo"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -612,6 +660,7 @@ fn measure_endpoint_speed(
     mihomo_bin: &Path,
     dir: &Path,
 ) -> f64 {
+    #[cfg(feature = "xcore")]
     if prefer_xcore_for_warp(proto) {
         let yaml = match warpconf::render_warp_config(acct, proto, ep, family, mtu, 0, 0) {
             Ok(y) => y,
@@ -733,6 +782,7 @@ pub fn scan_endpoints(
                 }
                 for ep in chunk {
                     let started = Instant::now();
+                    #[cfg(feature = "xcore")]
                     let res = if scan_xcore {
                         let yaml = match warpconf::render_warp_config(
                             &acct, proto, &ep, family, mtu, 0, 0,
@@ -762,48 +812,12 @@ pub fn scan_endpoints(
                             Err(e) => Err(e),
                         }
                     } else {
-                        let mixed = free_port();
-                        let api = free_port();
-                        if mixed == 0 || api == 0 || mixed == api {
-                            continue;
-                        }
-                        let yaml = match warpconf::render_warp_config(
-                            &acct, proto, &ep, family, mtu, mixed, api,
-                        ) {
-                            Ok(y) => y,
-                            Err(e) => {
-                                push_log(&logs, format!("scan: 渲染 {ep} 失败: {e}"));
-                                continue;
-                            }
-                        };
-                        if let Err(e) = mihomo::write_config_atomic(&scan_dir, &yaml) {
-                            push_log(&logs, format!("scan: 写配置失败: {e}"));
-                            continue;
-                        }
-                        let mut spec = SidecarSpec::new("mihomo-scan", bin.clone());
-                        spec.args = vec!["-d".into(), scan_dir.to_string_lossy().into_owned()];
-                        spec.cwd = Some(scan_dir.clone());
-                        spec.log_path = Some(scan_dir.join("mihomo.log"));
-                        spec.ready = ReadyProbe::Http {
-                            url: format!("http://127.0.0.1:{api}/version"),
-                        };
-                        spec.start_timeout = Duration::from_secs(8);
-                        spec.stop_timeout = Duration::from_secs(4);
-                        spec.ports = vec![mixed, api];
-                        spec.env = vec![("SKIP_SYSTEM_IPV6_CHECK".into(), "1".into())];
-                        let mut sidecar = Sidecar::new(spec);
-                        let r = match sidecar.start(&mut |_| {}) {
-                            Ok(_) => crate::delay::measure_delay(
-                                api,
-                                "WARP",
-                                "http://www.gstatic.com/generate_204",
-                                3000,
-                            ),
-                            Err(e) => Err(e),
-                        };
-                        sidecar.stop(&mut |_| {});
-                        r
+                        scan_endpoint_via_mihomo(&acct, proto, &ep, family, mtu, &bin, &scan_dir, &logs)
                     };
+                    #[cfg(not(feature = "xcore"))]
+                    let res = scan_endpoint_via_mihomo(
+                        &acct, proto, &ep, family, mtu, &bin, &scan_dir, &logs,
+                    );
                     match res {
                         Ok(ms) => {
                             push_log(
@@ -914,9 +928,11 @@ pub fn with_temp_warp<T>(
         TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir underlay dir: {e}"))?;
+    #[cfg(feature = "xcore")]
     let use_xcore = prefer_xcore_for_warp(proto);
     let mut last_err = String::new();
     for ep in candidates.iter().take(2) {
+        #[cfg(feature = "xcore")]
         if use_xcore {
             let yaml = match warpconf::render_warp_config(&acct, proto, ep, family, 1280, 0, 0) {
                 Ok(y) => y,
@@ -1098,6 +1114,7 @@ mod tests {
 
     #[test]
     #[ignore]
+    #[cfg(feature = "xcore")]
     fn live_masque_h3_4443_throughput_check() {
         let (_p, acct) = ensure_account(&mut |m| eprintln!("acct: {m}")).expect("acct");
         for ep in ["162.159.198.2:4443", "162.159.198.1:8443"] {
@@ -1131,6 +1148,7 @@ mod tests {
 
     #[test]
     #[ignore]
+    #[cfg(feature = "xcore")]
     fn live_all_six_warp_protocols_on_xcore() {
         let (_p, acct) = ensure_account(&mut |m| eprintln!("acct: {m}")).expect("acct");
         let protos = [

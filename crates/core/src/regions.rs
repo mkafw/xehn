@@ -235,7 +235,7 @@ pub fn parse_server_list(compressed: &[u8]) -> Result<Vec<String>, String> {
 }
 
 fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let mut cmd = std::process::Command::new("curl.exe");
+    let mut cmd = std::process::Command::new(crate::paths::curl_bin_name());
     cmd.args([
         "-sS",
         "--http1.1",
@@ -243,7 +243,7 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
         "35",
         "-L",
         "-A",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) xehn/0.1",
+        "Mozilla/5.0 (X11; Linux x86_64) xehn/0.1",
         "--noproxy",
         "*",
         url,
@@ -251,12 +251,7 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::paths::hide_window(&mut cmd);
     let out = cmd.output().map_err(|e| format!("run curl: {e}"))?;
     if !out.status.success() || out.stdout.is_empty() {
         return Err(format!(

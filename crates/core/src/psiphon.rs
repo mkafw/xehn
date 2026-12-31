@@ -60,7 +60,7 @@ pub fn resolve_exe(core_dir: &Path) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let p = core_dir.join("psiphon.exe");
+    let p = core_dir.join(crate::paths::psiphon_bin_name());
     if p.is_file() { Some(p) } else { None }
 }
 
@@ -135,15 +135,10 @@ impl PsiphonProcess {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        crate::paths::hide_window(&mut cmd);
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("启动 psiphon.exe 失败: {e}"))?;
+            .map_err(|e| format!("启动 {} 失败: {e}", crate::paths::psiphon_bin_name()))?;
         let job = match xehnext_sys::proc::Job::new() {
             Ok(j) => j,
             Err(e) => {

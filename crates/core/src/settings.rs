@@ -85,7 +85,11 @@ fn default_warp_proto() -> String {
     "wg".into()
 }
 fn default_core_engine() -> String {
-    "xcore".into()
+    if cfg!(feature = "xcore") {
+        "xcore".into()
+    } else {
+        "mihomo".into()
+    }
 }
 
 impl Default for Settings {
@@ -119,7 +123,7 @@ impl Default for Settings {
             active_proxy: String::new(),
             mixed_port: 7890,
             api_port: 9090,
-            core_engine: "xcore".into(),
+            core_engine: default_core_engine(),
             sub_sources: Vec::new(),
             active_sub: String::new(),
         }
@@ -160,10 +164,12 @@ impl Settings {
             }
             Err(_) => Settings::default(),
         };
-        // Migrate the old default ("mihomo") to the Rust core. mihomo stays
-        // available as the fallback and via XEHN_CORE=mihomo.
-        if s.core_engine.is_empty() || s.core_engine.eq_ignore_ascii_case("mihomo") {
-            s.core_engine = "xcore".into();
+        if cfg!(feature = "xcore") {
+            if s.core_engine.is_empty() || s.core_engine.eq_ignore_ascii_case("mihomo") {
+                s.core_engine = "xcore".into();
+            }
+        } else if s.core_engine.is_empty() || s.core_engine.eq_ignore_ascii_case("xcore") {
+            s.core_engine = "mihomo".into();
         }
         s
     }

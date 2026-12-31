@@ -293,8 +293,10 @@ struct XCoreRotation {
 pub struct XCoreExit {
     spec: MihomoSpec,
     target: ProbeTarget,
+    #[cfg(feature = "xcore")]
     service: Option<xcore::xcore::service::XcoreService>,
     tun: Option<(String, u16)>,
+    #[cfg(feature = "xcore")]
     tun_runtime: Option<xcore::win_tun::TunRuntime>,
     fallback: Option<Box<dyn ExitDriver>>,
     node: Option<String>,
@@ -307,8 +309,10 @@ impl XCoreExit {
         Self {
             spec,
             target,
+            #[cfg(feature = "xcore")]
             service: None,
             tun: None,
+            #[cfg(feature = "xcore")]
             tun_runtime: None,
             fallback: None,
             node: None,
@@ -330,13 +334,15 @@ impl XCoreExit {
     }
 
     pub fn api_port(&self) -> u16 {
-        self.service
-            .as_ref()
-            .and_then(|s| s.api_addr.map(|a| a.port()))
-            .unwrap_or(self.spec.api_port)
+        #[cfg(feature = "xcore")]
+        if let Some(port) = self.service.as_ref().and_then(|s| s.api_addr.map(|a| a.port())) {
+            return port;
+        }
+        self.spec.api_port
     }
 
     /// Rotate the WARP endpoint across ranked candidates on retry/reconnect.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_rotation(
         mut self,
         acct: WarpAccount,
@@ -462,6 +468,7 @@ impl XCoreExit {
         self.spec.work_dir.clone()
     }
 
+    #[cfg(feature = "xcore")]
     fn start_xcore(&mut self, log: &mut dyn FnMut(&str)) -> Result<(), String> {
         self.rotate_if_needed(log);
         let geo = self.geo_dir();
@@ -544,6 +551,18 @@ impl XCoreExit {
         self.service = Some(svc);
         Ok(())
     }
+
+    #[cfg(not(feature = "xcore"))]
+    fn start_xcore(&mut self, log: &mut dyn FnMut(&str)) -> Result<(), String> {
+        let _ = (
+            self.geo_dir(),
+            &self.node,
+            &self.tun,
+            &self.target,
+        );
+        self.rotate_if_needed(log);
+        Err("xcore feature is not enabled in this build".into())
+    }
 }
 
 impl ExitDriver for XCoreExit {
@@ -568,19 +587,23 @@ impl ExitDriver for XCoreExit {
         Ok(())
     }
     fn stop(&mut self, log: &mut dyn FnMut(&str)) {
-        if let Some(tun) = self.tun_runtime.take() {
-            tun.stop();
-            log("xcore: TUN adapter removed");
-        }
-        if let Some(svc) = self.service.take() {
-            drop(svc);
-            log("xcore: stopped");
+        #[cfg(feature = "xcore")]
+        {
+            if let Some(tun) = self.tun_runtime.take() {
+                tun.stop();
+                log("xcore: TUN adapter removed");
+            }
+            if let Some(svc) = self.service.take() {
+                drop(svc);
+                log("xcore: stopped");
+            }
         }
         if let Some(fb) = self.fallback.as_mut() {
             fb.stop(log);
         }
     }
     fn health(&mut self, deadline: Instant) -> Result<u64, String> {
+        #[cfg(feature = "xcore")]
         if self.service.is_some() {
             let res = if let Some(group) = &self.health_via_api {
                 let remain_ms = deadline
@@ -605,7 +628,11 @@ impl ExitDriver for XCoreExit {
         Err("xcore is not running".into())
     }
     fn is_running(&self) -> bool {
-        self.service.is_some() || self.fallback.as_ref().is_some_and(|f| f.is_running())
+        #[cfg(feature = "xcore")]
+        if self.service.is_some() {
+            return true;
+        }
+        self.fallback.as_ref().is_some_and(|f| f.is_running())
     }
     fn tick(&mut self, log: &mut dyn FnMut(&str)) {
         if let Some(fb) = self.fallback.as_mut() {
@@ -613,11 +640,14 @@ impl ExitDriver for XCoreExit {
         }
     }
     fn tun_self_dns(&self) -> bool {
-        // Like FlClash/Clash TUN: the TUN adapter carries its own resolvers
-        // (198.18.0.2 / fdfe:dcba:9876::2) at metric 1; physical adapters are
-        // never rewritten, so a crash/kill can never leave the host without
-        // working DNS.
-        self.tun_runtime.is_some()
+        #[cfg(feature = "xcore")]
+        {
+            self.tun_runtime.is_some()
+        }
+        #[cfg(not(feature = "xcore"))]
+        {
+            false
+        }
     }
 }
 
@@ -660,7 +690,7 @@ const OVPN_HEALTH_URL: &str = "http://1.1.1.1/generate_204";
 /// curl exit code 28 (timeout) still carries a valid partial sample in `-w`;
 /// the caller ignores the exit code on purpose.
 fn curl_download_probe(proxy_port: u16, url: &str, max_time: &str) -> (u16, f64, f64) {
-    let mut cmd = std::process::Command::new("curl.exe");
+    let mut cmd = std::process::Command::new(crate::paths::curl_bin_name());
     let mut args: Vec<String> = vec![
         "-sS".into(),
         "-L".into(),
@@ -670,7 +700,7 @@ fn curl_download_probe(proxy_port: u16, url: &str, max_time: &str) -> (u16, f64,
         "-x".into(),
         format!("http://127.0.0.1:{proxy_port}"),
         "-o".into(),
-        "NUL".into(),
+        crate::paths::null_device().into(),
         "-w".into(),
         "%{http_code} %{size_download} %{time_total}".into(),
     ];
@@ -683,12 +713,7 @@ fn curl_download_probe(proxy_port: u16, url: &str, max_time: &str) -> (u16, f64,
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::paths::hide_window(&mut cmd);
     let Ok(out) = cmd.output() else {
         return (0, 0.0, 0.0);
     };
@@ -771,11 +796,11 @@ fn probe_openvpn_session_bps(mixed_port: u16) -> Option<f64> {
 /// Basic reachability proof through the exit (independent of the speed hosts):
 /// a tiny plain-HTTP request that must return 2xx/3xx.
 fn probe_openvpn_http_ok(mixed_port: u16) -> bool {
-    let mut cmd = std::process::Command::new("curl.exe");
+    let mut cmd = std::process::Command::new(crate::paths::curl_bin_name());
     cmd.args([
         "-sS",
         "-o",
-        "NUL",
+        crate::paths::null_device(),
         "-m",
         "4",
         "-x",
@@ -787,12 +812,7 @@ fn probe_openvpn_http_ok(mixed_port: u16) -> bool {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::paths::hide_window(&mut cmd);
     let Ok(out) = cmd.output() else {
         return false;
     };

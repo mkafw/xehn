@@ -6,7 +6,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -51,7 +51,7 @@ impl Drop for XrayServer {
 }
 
 impl XrayServer {
-    fn start(exe: &PathBuf, work: &PathBuf, access_log: &PathBuf) -> Option<Self> {
+    fn start(exe: &Path, work: &Path, access_log: &Path) -> Option<Self> {
         let port = free_port();
         let cfg = serde_json::json!({
             "log": {

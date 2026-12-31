@@ -9,87 +9,7 @@
 //! the Internet Options dialog uses), then a direct registry edit, then a
 //! hidden `reg.exe`; every path must survive a read-back to count as success.
 
-use std::ffi::c_void;
-use std::io;
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
-use std::process::Command;
-
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-};
-
-const INTERNET_SETTINGS_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-const PROXY_SERVER_KEY: &str = "ProxyServer";
-const PROXY_ENABLE_KEY: &str = "ProxyEnable";
-const PROXY_OVERRIDE_KEY: &str = "ProxyOverride";
-const PROXY_AUTO_CONFIG_KEY: &str = "AutoConfigURL";
-const PROXY_AUTO_DETECT_KEY: &str = "AutoDetect";
-
-const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
-const INTERNET_OPTION_REFRESH: u32 = 37;
-const INTERNET_OPTION_PER_CONN_OPTION: u32 = 75;
-
-const PER_CONN_FLAGS: u32 = 1;
-const PER_CONN_PROXY_SERVER: u32 = 2;
-const PER_CONN_PROXY_BYPASS: u32 = 3;
-const PER_CONN_AUTO_CONFIG_URL: u32 = 4;
-const PER_CONN_AUTO_DISCOVERY: u32 = 5;
-
-const PROXY_TYPE_DIRECT: u32 = 1;
-const PROXY_TYPE_PROXY: u32 = 2;
-const PROXY_TYPE_AUTO_PROXY_URL: u32 = 4;
-const PROXY_TYPE_AUTO_DETECT: u32 = 8;
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-// wininet is resolved dynamically: the MinGW target ships libwininet.a but the
-// cross sysroot's link search path does not always include it, and kernel32 is
-// already linked by std.
-unsafe extern "system" {
-    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
-    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
-}
-
-type InternetSetOptionWFn =
-    unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32;
-
-fn internet_set_option_w(
-    h_internet: *mut c_void,
-    dw_option: u32,
-    lp_buffer: *mut c_void,
-    dw_buffer_length: u32,
-) -> i32 {
-    use std::sync::OnceLock;
-    static FUNC: OnceLock<Option<InternetSetOptionWFn>> = OnceLock::new();
-    let func = *FUNC.get_or_init(|| {
-        // SAFETY: `dll` is a NUL-terminated UTF-16 literal and `name` is a
-        // NUL-terminated ASCII literal; both outlive the calls.
-        unsafe {
-            let dll = LoadLibraryW(wide("wininet.dll").as_ptr());
-            if dll.is_null() {
-                return None;
-            }
-            let addr = GetProcAddress(dll, c"InternetSetOptionW".as_ptr().cast());
-            if addr.is_null() {
-                None
-            } else {
-                Some(std::mem::transmute::<*mut c_void, InternetSetOptionWFn>(addr))
-            }
-        }
-    });
-    match func {
-        Some(f) => {
-            // SAFETY: caller passes a buffer valid for the given length, as
-            // required by InternetSetOptionW.
-            unsafe { f(h_internet, dw_option, lp_buffer, dw_buffer_length) }
-        }
-        None => 0,
-    }
-}
 
 /// Pre-change proxy values, restored verbatim on disconnect.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,7 +51,87 @@ impl From<&ProxySnapshot> for ProxyValues {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(windows)]
+mod platform {
+    use super::{ProxySnapshot, ProxyValues};
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
+        RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    };
+
+const INTERNET_SETTINGS_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+const PROXY_SERVER_KEY: &str = "ProxyServer";
+const PROXY_ENABLE_KEY: &str = "ProxyEnable";
+const PROXY_OVERRIDE_KEY: &str = "ProxyOverride";
+const PROXY_AUTO_CONFIG_KEY: &str = "AutoConfigURL";
+const PROXY_AUTO_DETECT_KEY: &str = "AutoDetect";
+
+const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+const INTERNET_OPTION_REFRESH: u32 = 37;
+const INTERNET_OPTION_PER_CONN_OPTION: u32 = 75;
+
+const PER_CONN_FLAGS: u32 = 1;
+const PER_CONN_PROXY_SERVER: u32 = 2;
+const PER_CONN_PROXY_BYPASS: u32 = 3;
+const PER_CONN_AUTO_CONFIG_URL: u32 = 4;
+const PER_CONN_AUTO_DISCOVERY: u32 = 5;
+
+const PROXY_TYPE_DIRECT: u32 = 1;
+const PROXY_TYPE_PROXY: u32 = 2;
+const PROXY_TYPE_AUTO_PROXY_URL: u32 = 4;
+const PROXY_TYPE_AUTO_DETECT: u32 = 8;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    unsafe extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    type InternetSetOptionWFn =
+        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32;
+
+    fn internet_set_option_w(
+        h_internet: *mut c_void,
+        dw_option: u32,
+        lp_buffer: *mut c_void,
+        dw_buffer_length: u32,
+    ) -> i32 {
+        use std::sync::OnceLock;
+        static FUNC: OnceLock<Option<InternetSetOptionWFn>> = OnceLock::new();
+        let func = *FUNC.get_or_init(|| {
+            // SAFETY: `dll` is a NUL-terminated UTF-16 literal and `name` is ASCII.
+            unsafe {
+                let dll = LoadLibraryW(wide("wininet.dll").as_ptr());
+                if dll.is_null() {
+                    return None;
+                }
+                let addr = GetProcAddress(dll, c"InternetSetOptionW".as_ptr().cast());
+                if addr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, InternetSetOptionWFn>(
+                        addr,
+                    ))
+                }
+            }
+        });
+        match func {
+            Some(f) => {
+                // SAFETY: caller passes a buffer valid for the given length.
+                unsafe { f(h_internet, dw_option, lp_buffer, dw_buffer_length) }
+            }
+            None => 0,
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyAccess {
     Read,
     Write,
@@ -295,38 +295,33 @@ fn reg_set_dword(key: HKEY, name: &str, value: u32) -> io::Result<()> {
     }
 }
 
-/// Read the machine proxy settings exactly as they are now. A failed read
-/// degrades to an all-empty (no proxy) snapshot, matching Go.
-pub fn read_proxy_snapshot() -> ProxySnapshot {
-    let Ok(key) = open_settings(KeyAccess::Read) else {
-        return ProxySnapshot::default();
-    };
-    ProxySnapshot {
-        server: reg_get_string(key.0, PROXY_SERVER_KEY).unwrap_or_default(),
-        override_list: reg_get_string(key.0, PROXY_OVERRIDE_KEY).unwrap_or_default(),
-        enable: reg_get_dword(key.0, PROXY_ENABLE_KEY).unwrap_or(0),
-        auto_config_url: reg_get_string(key.0, PROXY_AUTO_CONFIG_KEY).unwrap_or_default(),
-        auto_detect: reg_get_dword(key.0, PROXY_AUTO_DETECT_KEY).unwrap_or(0),
+    pub(super) fn read_proxy_snapshot() -> ProxySnapshot {
+        let Ok(key) = open_settings(KeyAccess::Read) else {
+            return ProxySnapshot::default();
+        };
+        ProxySnapshot {
+            server: reg_get_string(key.0, PROXY_SERVER_KEY).unwrap_or_default(),
+            override_list: reg_get_string(key.0, PROXY_OVERRIDE_KEY).unwrap_or_default(),
+            enable: reg_get_dword(key.0, PROXY_ENABLE_KEY).unwrap_or(0),
+            auto_config_url: reg_get_string(key.0, PROXY_AUTO_CONFIG_KEY).unwrap_or_default(),
+            auto_detect: reg_get_dword(key.0, PROXY_AUTO_DETECT_KEY).unwrap_or(0),
+        }
     }
-}
 
-/// Tell WinINET (and through it the shell) that proxy settings changed.
-pub fn notify_proxy_change() {
-    // A null handle and null buffer is the documented way to broadcast a
-    // settings change; the return value is ignored.
-    let _ = internet_set_option_w(
-        std::ptr::null_mut(),
-        INTERNET_OPTION_SETTINGS_CHANGED,
-        std::ptr::null_mut(),
-        0,
-    );
-    let _ = internet_set_option_w(
-        std::ptr::null_mut(),
-        INTERNET_OPTION_REFRESH,
-        std::ptr::null_mut(),
-        0,
-    );
-}
+    pub(super) fn notify_proxy_change() {
+        let _ = internet_set_option_w(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            std::ptr::null_mut(),
+            0,
+        );
+        let _ = internet_set_option_w(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_REFRESH,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
 
 fn per_conn_flags(v: &ProxyValues) -> u32 {
     let mut flags = if v.enable != 0 {
@@ -479,42 +474,133 @@ fn verify_readback(v: &ProxyValues) -> bool {
         && snap.auto_detect == v.auto_detect
 }
 
-/// Commit one proxy state through the WinINet API → registry → reg.exe chain;
-/// every path is verified by read-back. Returns an error naming all three
-/// failures when none took effect.
-fn apply_proxy_values(v: &ProxyValues) -> Result<(), String> {
-    let e_wininet = set_policy_via_wininet(v);
-    if e_wininet.is_ok() && verify_readback(v) {
-        return Ok(());
+    pub(super) fn apply_proxy_values(v: &ProxyValues) -> Result<(), String> {
+        let e_wininet = set_policy_via_wininet(v);
+        if e_wininet.is_ok() && verify_readback(v) {
+            return Ok(());
+        }
+        let e_reg = write_via_registry(v);
+        if e_reg.is_ok() && verify_readback(v) {
+            return Ok(());
+        }
+        let e_exe = write_via_reg_exe(v);
+        if e_exe.is_ok() && verify_readback(v) {
+            return Ok(());
+        }
+        let fmt = |r: &Result<(), String>| match r {
+            Ok(()) => "ok(未回读)".to_string(),
+            Err(e) => e.clone(),
+        };
+        Err(format!(
+            "注册表({}) · WinInet API({}) · reg.exe({})",
+            fmt(&e_reg),
+            fmt(&e_wininet),
+            fmt(&e_exe)
+        ))
     }
-    let e_reg = write_via_registry(v);
-    if e_reg.is_ok() && verify_readback(v) {
-        return Ok(());
-    }
-    let e_exe = write_via_reg_exe(v);
-    if e_exe.is_ok() && verify_readback(v) {
-        return Ok(());
-    }
-    let fmt = |r: &Result<(), String>| match r {
-        Ok(()) => "ok(未回读)".to_string(),
-        Err(e) => e.clone(),
-    };
-    Err(format!(
-        "注册表({}) · WinInet API({}) · reg.exe({})",
-        fmt(&e_reg),
-        fmt(&e_wininet),
-        fmt(&e_exe)
-    ))
 }
 
-/// Point the WinINET proxy at `127.0.0.1:<port>` (manual proxy, `<local>`
-/// bypass kept) and return the snapshot to restore on disconnect.
+#[cfg(unix)]
+mod platform {
+    use super::{ProxySnapshot, ProxyValues};
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn state_file() -> PathBuf {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("xehn-proxy-state.json")
+    }
+
+    fn gsettings_get(schema: &str, key: &str) -> Option<String> {
+        let out = Command::new("gsettings")
+            .args(["get", schema, key])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Some(s.trim_matches('\'').to_string())
+    }
+
+    fn gsettings_set(schema: &str, key: &str, val: &str) -> bool {
+        Command::new("gsettings")
+            .args(["set", schema, key, val])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    pub(super) fn read_proxy_snapshot() -> ProxySnapshot {
+        if let Some(mode) = gsettings_get("org.gnome.system.proxy", "mode") {
+            if mode == "manual" {
+                let host = gsettings_get("org.gnome.system.proxy.http", "host").unwrap_or_default();
+                let port = gsettings_get("org.gnome.system.proxy.http", "port").unwrap_or_default();
+                let server = if !host.is_empty() && port != "0" && !port.is_empty() {
+                    format!("{host}:{port}")
+                } else {
+                    String::new()
+                };
+                return ProxySnapshot {
+                    server,
+                    enable: 1,
+                    ..ProxySnapshot::default()
+                };
+            }
+            return ProxySnapshot::default();
+        }
+        std::fs::read_to_string(state_file())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn notify_proxy_change() {}
+
+    pub(super) fn apply_proxy_values(v: &ProxyValues) -> Result<(), String> {
+        let snap = ProxySnapshot {
+            server: v.server.clone(),
+            override_list: v.override_list.clone(),
+            enable: v.enable,
+            auto_config_url: v.auto_config_url.clone(),
+            auto_detect: v.auto_detect,
+        };
+        if let Ok(json) = serde_json::to_string(&snap) {
+            let _ = std::fs::write(state_file(), json);
+        }
+        if v.enable == 1 && !v.server.is_empty() {
+            if let Some((host, port)) = v.server.rsplit_once(':') {
+                let _ = gsettings_set("org.gnome.system.proxy", "mode", "'manual'");
+                let _ = gsettings_set("org.gnome.system.proxy.http", "host", host);
+                let _ = gsettings_set("org.gnome.system.proxy.http", "port", port);
+                let _ = gsettings_set("org.gnome.system.proxy.https", "host", host);
+                let _ = gsettings_set("org.gnome.system.proxy.https", "port", port);
+                let _ = gsettings_set("org.gnome.system.proxy.socks", "host", host);
+                let _ = gsettings_set("org.gnome.system.proxy.socks", "port", port);
+            }
+        } else {
+            let _ = gsettings_set("org.gnome.system.proxy", "mode", "'none'");
+        }
+        Ok(())
+    }
+}
+
+/// Read the machine proxy settings exactly as they are now.
+pub fn read_proxy_snapshot() -> ProxySnapshot {
+    platform::read_proxy_snapshot()
+}
+
+/// Notify the OS shell that proxy settings changed.
+pub fn notify_proxy_change() {
+    platform::notify_proxy_change();
+}
+
+/// Point the system proxy at `127.0.0.1:<port>` and return the snapshot to
+/// restore on disconnect.
 pub fn set_system_proxy(port: u16) -> Result<ProxySnapshot, String> {
     let mut snap = read_proxy_snapshot();
     let server = format!("127.0.0.1:{port}");
-    // If the current value already points at our port it is a leftover from a
-    // previous session, not the user's baseline: snapshot a clean no-proxy
-    // baseline instead of restoring a dead port later.
     if snap.server == server {
         snap.server.clear();
         snap.enable = 0;
@@ -536,18 +622,18 @@ pub fn set_system_proxy(port: u16) -> Result<ProxySnapshot, String> {
         auto_config_url: String::new(),
         auto_detect: 0,
     };
-    apply_proxy_values(&values)?;
+    platform::apply_proxy_values(&values)?;
     Ok(snap)
 }
 
 /// Restore the values captured by [`set_system_proxy`].
 pub fn unset_system_proxy(snap: &ProxySnapshot) -> Result<(), String> {
-    apply_proxy_values(&ProxyValues::from(snap))
+    platform::apply_proxy_values(&ProxyValues::from(snap))
 }
 
 /// Disable the machine proxy outright (the watchdog's last resort).
 pub fn clear_system_proxy() -> Result<(), String> {
-    apply_proxy_values(&ProxyValues::default())
+    platform::apply_proxy_values(&ProxyValues::default())
 }
 
 /// Whether the machine proxy is enabled and pointing at `127.0.0.1:<port>`.

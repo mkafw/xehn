@@ -31,6 +31,7 @@ slint = { version = "1.19.1", default-features = false, features = [
     "image-default-formats",
 ] }
 slint-build = "1.19.1"
+libc = "0.2"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -64,9 +65,6 @@ missing_safety_doc = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
-
-[patch.crates-io]
-h3 = { path = "../xcore/vendor/h3" }
 
 [profile.release]
 opt-level = 3

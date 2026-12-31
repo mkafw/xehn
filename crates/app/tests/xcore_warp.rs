@@ -1,3 +1,4 @@
+#![cfg(feature = "xcore")]
 //! Native WARP through X-Core: render the same WireGuard config the mihomo
 //! exit receives and run it on the in-process X-Core engine instead.
 

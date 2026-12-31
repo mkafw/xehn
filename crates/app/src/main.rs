@@ -26,7 +26,7 @@
 //! `watchdog --client-pid <pid>` (detached helper that restores the system
 //! proxy if the shell is killed without disconnecting).
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -38,6 +38,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod cli;
 
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
 use xehnext_core::health::{HealthGuard, SlidingHealth};
@@ -351,23 +353,20 @@ struct EngineShared {
 /// Ask Cloudflare's trace endpoint for the connection's IP and colo. Used
 /// only as an IP fallback when the geo-IP API is unreachable.
 fn probe_cloudflare_trace(proxy_port: u16) -> Option<(String, String)> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("curl.exe")
-        .args([
-            "-sS",
-            "-m",
-            "8",
-            "-x",
-            &format!("http://127.0.0.1:{proxy_port}"),
-            "https://www.cloudflare.com/cdn-cgi/trace",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new(xehnext_core::paths::curl_bin_name());
+    cmd.args([
+        "-sS",
+        "-m",
+        "8",
+        "-x",
+        &format!("http://127.0.0.1:{proxy_port}"),
+        "https://www.cloudflare.com/cdn-cgi/trace",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    xehnext_core::paths::hide_window(&mut cmd);
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -460,7 +459,7 @@ fn launch_geo_task(
         let res = (|| -> Result<bool, String> {
             let dir = xehnext_core::paths::core_dir()
                 .ok_or_else(|| "未找到内核目录".to_string())?;
-            let bin = dir.join("mihomo.exe");
+            let bin = dir.join(xehnext_core::paths::mihomo_bin_name());
             log::info!("geo: 开始任务（{reason}，forced={forced}）");
             if let Some(port) = live_port {
                 let mut logf = |m: &str| log::info!("geo: {m}");
@@ -1580,7 +1579,7 @@ fn spawn_warp_scan_if_needed(settings: Arc<Mutex<Settings>>, reason: &'static st
         match xehnext_core::warpreg::ensure_account(&mut |m| log::info!("scan: {m}")) {
             Ok((_, acct)) => {
                 if let Some(core_dir) = xehnext_core::paths::core_dir() {
-                    let bin = core_dir.join("mihomo.exe");
+                    let bin = core_dir.join(xehnext_core::paths::mihomo_bin_name());
                     let work = xehnext_core::paths::work_dir();
                     log::info!(
                         "scan: 开始扫描 WARP 端点（{} / {}，{reason}）",
@@ -2359,6 +2358,9 @@ fn main() {
     if let Some(code) = maybe_run_watchdog() {
         std::process::exit(code);
     }
+    if let Some(code) = cli::maybe_run_cli() {
+        std::process::exit(code);
+    }
     let started = Instant::now();
 
     // Single instance: the first process owns the mutex; later launches wake
@@ -3123,7 +3125,7 @@ fn main() {
                     let underlay = (|| -> Result<Vec<xehnext_core::vpngate::VpnGateNode>, String> {
                         let core_dir = xehnext_core::paths::core_dir()
                             .ok_or_else(|| "core dir not found".to_string())?;
-                        let bin = core_dir.join("mihomo.exe");
+                        let bin = core_dir.join(xehnext_core::paths::mihomo_bin_name());
                         let work = xehnext_core::paths::work_dir();
                         if snap.conn_mode == "subscription" {
                             xehnext_core::engine::with_subscription_underlay(
@@ -3248,7 +3250,7 @@ fn main() {
                 let batch = (|| -> Result<(usize, usize), String> {
                     let core_dir = xehnext_core::paths::core_dir()
                         .ok_or_else(|| "core dir not found".to_string())?;
-                    let bin = core_dir.join("mihomo.exe");
+                    let bin = core_dir.join(xehnext_core::paths::mihomo_bin_name());
                     let work = xehnext_core::paths::work_dir();
                     if target_nodes.iter().any(|n| {
                         n.profile.trim().is_empty() && !n.profile_sha.trim().is_empty()
@@ -4647,7 +4649,8 @@ fn main() {
             let elev = xehnext_sys::proc::is_elevated();
             let log_file = log_dir().join("shell.log");
             let text = format!(
-                "XEHN v{APP_VERSION}\nOS: windows\nElevated: {elev}\nCore: {}\nMode: {} / {}\nTUN: {}\nMixedPort: {}\nPhase: {phase}\nExit: {ip} ({cc} {city})\nLatency: {lat} ms\nLastError: {err}\nLog: {}\n",
+                "XEHN v{APP_VERSION}\nOS: {}\nElevated: {elev}\nCore: {}\nMode: {} / {}\nTUN: {}\nMixedPort: {}\nPhase: {phase}\nExit: {ip} ({cc} {city})\nLatency: {lat} ms\nLastError: {err}\nLog: {}\n",
+                std::env::consts::OS,
                 st_cfg.core_engine,
                 st_cfg.conn_mode,
                 st_cfg.proxy_mode,
@@ -4685,8 +4688,7 @@ fn main() {
             }
             let weak_bg = weak.clone();
             std::thread::spawn(move || {
-                use std::os::windows::process::CommandExt;
-                let mut cmd = std::process::Command::new("curl.exe");
+                let mut cmd = std::process::Command::new(xehnext_core::paths::curl_bin_name());
                 cmd.args([
                     "-sSL",
                     "-m",
@@ -4695,7 +4697,7 @@ fn main() {
                     "User-Agent: xehn-client",
                     "https://api.github.com/repos/hezhanleiok/xehn/releases/latest",
                 ]);
-                cmd.creation_flags(0x0800_0000);
+                xehnext_core::paths::hide_window(&mut cmd);
                 let msg = match cmd.output() {
                     Ok(out) if out.status.success() => {
                         let parsed: Result<serde_json::Value, _> =
@@ -4751,14 +4753,14 @@ fn main() {
             let en = shared_settings.lock().map(|g| g.lang == "en").unwrap_or(false);
             let weak_bg = weak.clone();
             std::thread::spawn(move || {
-                use std::os::windows::process::CommandExt;
+                let mihomo_name = xehnext_core::paths::mihomo_bin_name();
                 let mihomo_ver = xehnext_core::paths::core_dir()
-                    .map(|d| d.join("mihomo.exe"))
+                    .map(|d| d.join(mihomo_name))
                     .filter(|p| p.is_file())
                     .and_then(|bin| {
                         let mut cmd = std::process::Command::new(bin);
                         cmd.arg("-v");
-                        cmd.creation_flags(0x0800_0000);
+                        xehnext_core::paths::hide_window(&mut cmd);
                         cmd.output().ok()
                     })
                     .map(|out| {
@@ -4773,16 +4775,16 @@ fn main() {
                 let msg = match mihomo_ver {
                     Some(v) => {
                         if en {
-                            format!("X-Core built-in · fallback {v}")
+                            format!("mihomo core · {v}")
                         } else {
-                            format!("X-Core 内置 · 回退 {v}")
+                            format!("mihomo 内核 · {v}")
                         }
                     }
                     None => {
                         if en {
-                            "X-Core built-in (mihomo.exe not found)".into()
+                            format!("{mihomo_name} not found")
                         } else {
-                            "X-Core 内置（未找到 mihomo.exe）".into()
+                            format!("未找到 {mihomo_name}")
                         }
                     }
                 };

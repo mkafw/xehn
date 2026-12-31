@@ -17,9 +17,13 @@ getrandom = "0.2"
 x25519-dalek = { version = "3", features = ["static_secrets", "getrandom"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 ureq.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
 xehnext-ipc = { path = "../ipc" }
 xehnext-sys = { path = "../sys" }
-xcore = { path = "../../../xcore" }
+
+[features]
+xcore = []
 
 [lints]
 workspace = true
